@@ -131,6 +131,14 @@ impl ExchangePosition {
     }
 }
 
+/// One yield credit (staking, Earn interest): amount of asset, credited at time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExchangeReward {
+    pub asset: String,
+    pub amount: Decimal,
+    pub time: DateTime<Utc>,
+}
+
 /// A crypto_exchange_session row; the credentials are AES-GCM ciphertexts.
 #[derive(Debug, Clone, DbFromRow)]
 pub struct SessionRow {

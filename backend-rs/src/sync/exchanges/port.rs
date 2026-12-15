@@ -4,13 +4,14 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
 use super::binance::Binance;
 use super::kraken::Kraken;
 use super::meria::Meria;
-use super::model::{ExchangeCredentials, ExchangePosition, ExchangeType};
+use super::model::{ExchangeCredentials, ExchangePosition, ExchangeReward, ExchangeType};
 use super::okx::Okx;
 use crate::AppState;
 use crate::ledger::decimal::HALF_UP;
@@ -113,6 +114,17 @@ pub trait ExchangePort: Send + Sync {
 
     /// Whether these credentials can read the account. A refusal may carry a diagnostic.
     async fn test_connection(&self, credentials: &ExchangeCredentials) -> Result<bool, FetchError>;
+
+    /// Every yield credit since `since`, one entry per credit; none for an exchange whose
+    /// rewards are not read. Fails rather than return a partial list: a month missing half its
+    /// credits would overwrite a correct total with a short one.
+    async fn fetch_rewards(
+        &self,
+        _credentials: &ExchangeCredentials,
+        _since: DateTime<Utc>,
+    ) -> Result<Vec<ExchangeReward>, FetchError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The adapter of an exchange type. Every type has one; the Option keeps the service's
