@@ -416,6 +416,30 @@ Errors redirect with `ssoError={CODE}` to the page the flow came from: `/login` 
 
 ---
 
+#### `GET /api/dashboard/movers`
+
+- **Auth:** Required
+- **Query:** `limit` (int, default 5, clamped to 1–10, per list)
+
+Day-over-day moves of the held securities of the member's visible investment and employee-savings
+accounts, from each line's two newest `price_snapshot` rows of the last 10 days (keyed by ISIN for
+a line with one, else by ticker). Quantities merge across accounts at the member's share. Reads
+stored prices and stored logos only. Every key is always present; both dates are null when nothing
+has two snapshots.
+
+**Response `200` — `MoversResponse`:**
+```json
+{
+  "date": "2026-11-03", "previousDate": "2026-11-02",
+  "gainers": [{ "ticker": "AAPL", "name": "Apple", "logoUrl": "/api/instrument-logos/AAPL?v=1",
+                "priceEur": 190.10, "previousPriceEur": 185.00, "changePercent": 2.76,
+                "valueEur": 3802.00, "valueChangeEur": 102.00 }],
+  "losers": []
+}
+```
+
+---
+
 ### 3. Accounts — `/api/accounts`
 
 #### `GET /api/accounts`

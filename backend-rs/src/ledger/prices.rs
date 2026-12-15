@@ -430,6 +430,32 @@ pub async fn last_known_prices<'e>(
     Ok(rows.into_iter().map(|r| (r.ticker.clone(), r)).collect())
 }
 
+/// The two newest price_snapshot rows of each ticker dated within [from, to], by ticker then
+/// newest first: what a day-over-day move compares.
+pub async fn two_latest_prices<'e>(
+    db: impl DbExec<'e>,
+    tickers: &BTreeSet<String>,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> sqlx::Result<Vec<PriceSnapshot>> {
+    if tickers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tickers: Vec<&str> = tickers.iter().map(String::as_str).collect();
+    crate::db::query_as(
+        "SELECT id, ticker, date, price_eur, created_at \
+         FROM (SELECT id, ticker, date, price_eur, created_at, \
+               ROW_NUMBER() OVER (PARTITION BY ticker ORDER BY date DESC, id DESC) AS rn \
+               FROM price_snapshot WHERE ticker = ANY($1) AND date BETWEEN $2 AND $3) ranked \
+         WHERE rn <= 2 ORDER BY ticker, date DESC",
+    )
+    .bind(tickers.as_slice())
+    .bind(from)
+    .bind(to)
+    .fetch_all(db)
+    .await
+}
+
 /// findLatestByTickerBeforeOrOnDate.
 pub async fn latest_price_on_or_before<'e>(
     db: impl DbExec<'e>,

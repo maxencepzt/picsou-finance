@@ -177,6 +177,7 @@ POST	/api/crypto/wallet	WalletController	addWallet
 DELETE	/api/crypto/wallet/{id}	WalletController	removeWallet
 POST	/api/crypto/wallet/{id}/sync	WalletController	sync
 GET	/api/dashboard	DashboardController	getDashboard
+GET	/api/dashboard/movers	DashboardController	movers
 POST	/api/degiro/auth/complete	DegiroController	completeAuth
 POST	/api/degiro/auth/initiate	DegiroController	initiateAuth
 DELETE	/api/degiro/session	DegiroController	clearSession

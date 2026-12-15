@@ -7,6 +7,7 @@ mod core;
 mod holdings;
 mod institution_logo;
 mod isin_history;
+mod movers;
 mod positions;
 mod reads;
 mod realized_pnl;
