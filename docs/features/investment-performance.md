@@ -1,6 +1,6 @@
 # Feature: Investment performance, benchmark and fees
 
-> Last updated: 2026-11-03
+> Last updated: 2026-12-15
 
 ## Context
 
@@ -16,17 +16,17 @@ endpoints on `/api/analysis` answer them.
 The member's readable, **non-hidden** accounts whose type is `AssetClass.INVESTMENT` — `PEA`,
 `COMPTE_TITRES`, `CRYPTO`, `ASSURANCE_VIE`, `PER`, `EMPLOYEE_SAVINGS` — minus Revolut pocket
 sub-accounts (their balance is already in the parent). Each counts at the member's ownership
-share, through `AccountAccessResolver` as on the dashboard.
+share, through `ledger::access` (`readable_accounts`, `shares_for`, `weigh`) as on the dashboard.
 
 ### `GET /api/analysis/performance?months=12`
 
-`months` ∈ {3, 6, 12, 36, 60, 0}; 0 is all history (HistoryService's 1200-month "ALL"). Anything
-else is a 400.
+`months` ∈ {3, 6, 12, 36, 60, 0}; 0 is all history (`build_history`'s 1200-month "ALL"). Anything
+else is a 400, as is a non-integer `months`.
 
-The series is `HistoryService.buildHistory` over the accounts above: the daily, forward-filled sum
+The series is `accounts::history::build_history` over the accounts above: the daily, forward-filled sum
 of `balance_snapshot.balance` (V) and `invested_amount` (I), weighted by share, with today's point
 replaced by a live valuation. It is the dashboard chart's series restricted to investments.
-`PerformanceCalculator` then computes, with flow `F_t = I_t − I_{t−1}`:
+`performance::compute` then computes, with flow `F_t = I_t − I_{t−1}`:
 
 | Field | Formula | Null when |
 |---|---|---|
@@ -40,35 +40,34 @@ replaced by a live valuation. It is the dashboard chart's series restricted to i
 `from`/`to` are the first and last point dates (history can start later than the window); with no
 points they are the requested window. `valueEur`/`investedEur` are the last point's, 0 when empty.
 
-`Xirr` solves by bisection between −99.99 %/yr and an upper bound grown ×10 up to 1 000 000 %/yr:
+`performance::xirr` solves by bisection between −99.99 %/yr and an upper bound grown ×10 up to 1 000 000 %/yr:
 a bracket either has a sign change or proves there is no root, so a non-answer is `null` rather
 than a diverged Newton step.
 
 ### `GET /api/analysis/benchmark?key=MSCI_WORLD&months=12`
 
-`key` is the `BenchmarkKey` enum — `MSCI_WORLD` → `IWDA.AS`, `SP500` → `SXR8.DE`, `CAC40` →
-`C40.PA`, all EUR-quoted UCITS ETFs on the Yahoo adapter. An unknown key fails enum binding (400);
+`key` is the `BenchmarkKey` enum (exact constant name) — `MSCI_WORLD` → `IWDA.AS`, `SP500` → `SXR8.DE`, `CAC40` →
+`C40.PA`, all EUR-quoted UCITS ETFs on the Yahoo adapter. An unknown key is a 400, as Spring's enum binding was;
 no request ever names a ticker.
 
 The endpoint is **read-only**: it returns the `price_snapshot` rows for the mapped ticker over
 the window (`months=0`: every cached day), and `points` is `[]` until something has written them.
-A GET never changes state (`backend/CLAUDE.md`), so the series is filled by the existing price
-jobs, both reading the tickers from `BenchmarkKey.tickers()`, the single list:
+A GET never changes state, so the series is filled by the existing price
+jobs, both reading the tickers from `BenchmarkKey::tickers()`, the single list:
 
-- **`PriceBackfillRunner`** (startup): after the held tickers' 12 months, backfills the benchmarks
+- **`market::runners::price_backfill`** (startup): after the held tickers' 12 months, backfills the benchmarks
   over 60 months on the generic (non-crypto) route. 60 is the Yahoo adapter's longest daily range
-  (`5y`). `backfillHistoricalPrices` skips a ticker whose cached days already cover the range.
-- **`SchedulerService.refreshPrices`** (hourly): adds the benchmarks to the non-crypto set, so
-  `PriceService.refreshPrices` upserts today's row for them like for any held ticker. That is
+  (`5y`). `backfill_historical_prices` skips a ticker whose cached days already cover the range.
+- **`jobs::scheduler::refresh_prices`** (hourly): adds the benchmarks to the non-crypto set, so
+  `PriceService::refresh_prices` upserts today's row for them like for any held ticker. That is
   what makes the series grow by one day per day.
 
 Both skip the benchmarks when nothing at all is held, as they already skipped everything else: an
-empty instance has no performance to compare, and a booting `@SpringBootTest` context (scheduling
-is enabled) must not reach Yahoo.
+empty instance has no performance to compare, and a test instance must not reach Yahoo.
 
 ### `GET /api/analysis/fees?months=12`
 
-- **Lines**: every priced holding of the accounts above (`AccountService.getHoldings(Account)`),
+- **Lines**: every priced holding of the accounts above (`accounts::holdings::holdings_of`, which takes an account already resolved as readable),
   weighted by share and merged by ticker; a crypto account's coin is kept apart from a listed
   security with the same symbol. `terPercent` is `security_profile.ter_percent`, null for shares,
   coins, and funds no source has a TER for. Sorted by value, largest first.
@@ -77,14 +76,14 @@ is enabled) must not reach Yahoo.
   Both **null** when no line has a TER, never 0.
 - **Broker fees** over `[from, to]`: per transaction, `|fees|` plus `|amount|` when
   `txType = FEE`, converted to EUR from the account currency and weighted by share;
-  `brokerFeesCount` counts the transactions that carried one. With `months=0`, `from` is the
+  Only `transaction` rows of the investment accounts count. `brokerFeesCount` counts the transactions that carried one. With `months=0`, `from` is the
   earliest transaction found (today when none).
 
 ### Where the TER comes from
 
 It was already there. `V99__security_profile_fund_facts.sql` added `security_profile.ter_percent`
-and the weekly `SecurityProfileRefreshRunner` → `SecurityProfileService.refresh` fills it from
-**justETF** (`JustEtfProvider`, keyed on the fund's ISIN, field `tl_etf-basics_value_ter`), merged
+and the weekly security-profile refresh fills it from
+**justETF** (keyed on the fund's ISIN, field `tl_etf-basics_value_ter`), merged
 field by field so a source without a fee never erases one. No new migration was needed. See
 [portfolio-diversification.md](./portfolio-diversification.md) for the provider order.
 
@@ -98,32 +97,33 @@ the weighted TER, coverage, the costliest lines and the broker fees over 12 mont
 
 ### Key files
 
-- Backend: the three GETs (`/api/analysis/performance`, `/benchmark`, `/fees`) were written for the
-  Java backend; their port to the Rust backend (`backend-rs/`) is pending. The flow below describes
-  that implementation: account selection, currency and shares; TWR, index, volatility, drawdown and
-  XIRR flows (bisection solver); one whitelist of benchmark tickers; the benchmark series filled at
-  startup and by the scheduler.
+- `backend-rs/src/accounts/analysis/mod.rs` — the three GETs (`months`, `key` parsing)
+- `backend-rs/src/accounts/analysis/performance.rs` — account selection, currency and shares;
+  `compute` (TWR, index, volatility, drawdown, XIRR flows) and the `xirr` bisection solver;
+  `BenchmarkKey`, the only list of the benchmark tickers; the three response types
+- `backend-rs/src/market/runners.rs` (`price_backfill`), `backend-rs/src/jobs/scheduler.rs`
+  (`refresh_prices`) — fill the benchmark series
 
 ### Flow
 
 ```
-performance: readableAccounts → investment filter → HistoryService.buildHistory → PerformanceCalculator
+performance: readable_accounts → investment filter → history::build_history → performance::compute
 benchmark:   BenchmarkKey → price_snapshot (read only)
-             PriceBackfillRunner (5y at boot) + SchedulerService.refreshPrices (daily row) → price_snapshot
-fees:        investment accounts → getHoldings(Account) + SecurityProfile.terPercent
-             + TransactionRepository.findByAccountIdInAndDateBetweenOrderByDateAsc
+             runners::price_backfill (5y at boot) + scheduler::refresh_prices (daily row) → price_snapshot
+fees:        investment accounts → holdings::holdings_of + security_profile.ter_percent
+             + transaction rows of those accounts in [from, today]
 ```
 
 ## Technical choices
 
 | Choice | Why | Rejected alternative |
 |---|---|---|
-| Reuse `HistoryService.buildHistory` | Same forward fill, shares and live today point as the dashboard chart, so the two never disagree | A second snapshot reader |
-| Pure `PerformanceCalculator` / `Xirr` on doubles | Testable with hand-checked numbers; statistics need `sqrt`/`pow` anyway | BigDecimal maths in the service |
+| Reuse `history::build_history` | Same forward fill, shares and live today point as the dashboard chart, so the two never disagree | A second snapshot reader |
+| Pure `compute` / `xirr` on f64 (allow-listed in `no_floats.rs`) | Testable with hand-checked numbers; statistics need `sqrt`/`pow` anyway. Each figure leaves as `BigDecimal.valueOf(x).setScale(n, HALF_UP)` would, in a Decimal | Decimal maths in the service |
 | Bisection for XIRR | Always terminates; no root is detected, not diverged into | Newton–Raphson |
-| `@JsonInclude(ALWAYS)` on the response records | The contract sends nulls; the app default `non_null` omits them | Leaving keys out |
+| Null fields serialised as `null` (no `skip_serializing_none`) | The contract sends nulls, as Java's `@JsonInclude(ALWAYS)` did | Leaving keys out |
 | Benchmark fed by the price jobs, endpoint read-only | A GET must not change state; the jobs already own every `price_snapshot` write | Backfilling on request (first version) |
-| `getHoldings(Account)` overload | The id-based form only admits the owner, so a co-owner would 404 | Calling `getHoldings(id, memberId)` |
+| `holdings_of(account)` rather than `owned_holdings` | The owner-only form would 404 a co-owner | Calling it by id and member |
 
 ## Gotchas / Pitfalls
 
@@ -151,15 +151,16 @@ fees:        investment accounts → getHoldings(Account) + SecurityProfile.terP
 
 ## Tests
 
-- `PerformanceCalculatorTest` — empty, single point, flat series, deposit, zero base, known drawdown,
-  one-year 10 %, mid-year deposit XIRR (10.0713 %), volatility of ±1 % days, unknown basis
-- `XirrTest` — Excel's documented example (37.3362535 %), a loss, no root
-- `InvestmentPerformanceServiceTest` — account filter, ALL range, empty, bad window, benchmark
-  served from the cache with no provider call, fee merging/shares/TER, null-not-zero
-- `PriceBackfillRunnerTest`, `SchedulerServiceTest` — the benchmark tickers are backfilled (60
-  months, non-crypto) and refreshed hourly alongside the held ones, and not at all when nothing is held
-- `AnalysisResponsesJsonTest` — nulls survive the global `non_null` setting
-- `AnalysisControllerTest` — member scoping
+- `backend-rs/src/accounts/analysis/performance.rs` (unit) — the Java `PerformanceCalculatorTest`
+  and `XirrTest` cases: empty, single point, flat series, deposit, zero base, known drawdown,
+  one-year 10 %, mid-year deposit XIRR (10.0713 %), volatility of ±1 % days, unknown basis; Excel's
+  documented XIRR example (37.3362535 %), a loss, no root; rounding; benchmark key parsing
+- `backend-rs/tests/integration/accounts/analysis_performance.rs` — account filter, nulls sent,
+  bad window, empty member; benchmark window, all history, unknown key; fee merging/shares/TER,
+  window and all-history `from`, null-not-zero
+- `backend-rs/tests/integration/market/runners.rs`, `jobs.rs` — the benchmark tickers are
+  backfilled over five years and refreshed hourly alongside the held ones, and not at all when
+  nothing is held
 
 ## Links
 

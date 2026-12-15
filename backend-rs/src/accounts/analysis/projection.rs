@@ -12,10 +12,13 @@ use serde::Serialize;
 
 use super::inflow;
 use super::math::{jmax, scale2};
+use super::monte_carlo;
+use super::performance::value_of;
 use super::pyramid::WealthPyramidResponse;
 use crate::accounts::classification::overrides_of;
 use crate::accounts::tracked_fund;
 use crate::db;
+use crate::error::{AppError, AppResult};
 use crate::ledger::access::{self, weigh};
 use crate::ledger::decimal::{HALF_UP, round_significant, set_scale};
 use crate::ledger::model::WealthTier;
@@ -165,13 +168,7 @@ pub async fn project(
     today: NaiveDate,
 ) -> sqlx::Result<ProjectionResponse> {
     let years = requested_years.clamp(MIN_YEARS, MAX_YEARS);
-    let mut mix = [Decimal::ZERO; 5];
-    mix[index(WealthTier::SafetyNet)] = pyramid.safety_net.value_eur;
-    let mut targets: [Option<Decimal>; 5] = [None; 5];
-    for line in &pyramid.tiers {
-        mix[index(line.tier)] = line.value_eur;
-        targets[index(line.tier)] = Some(line.target_percent);
-    }
+    let (mix, targets) = mix_of(pyramid);
     let plans = plans_for(conn, member_id).await?;
     let detected = inflow::detect(conn, prices, pyramid, member_id, today).await?;
     let start = month_of(today);
@@ -197,6 +194,178 @@ pub async fn project(
         scenarios,
         allocation: allocation(&mix, &targets, &plans, start, years),
     })
+}
+
+/// The fan's seed: the same portfolio gives the same odds on every load, so a figure that
+/// changes means the portfolio changed, not the dice.
+const RISK_SEED: u64 = 20_261_107;
+
+/// The investable portfolio projected over many random futures (Monte-Carlo), from the same
+/// base and plans as ProjectionResponse.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RiskOutlookResponse {
+    #[serde(with = "crate::accounts::jdecimal")]
+    base_value_eur: Decimal,
+    years: i64,
+    paths: usize,
+    points: Vec<RiskBand>,
+    summary: RiskSummary,
+    assumptions: Vec<RiskAssumption>,
+}
+
+/// Percentiles of the portfolio value on one date; `contributed_eur` is capital in.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RiskBand {
+    date: NaiveDate,
+    #[serde(with = "crate::accounts::jdecimal")]
+    p10_eur: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    p25_eur: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    p50_eur: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    p75_eur: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    p90_eur: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    contributed_eur: Decimal,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RiskSummary {
+    #[serde(with = "crate::accounts::jdecimal")]
+    p5_eur: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    below_contributed_percent: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    drawdown_percent: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    drawdown_threshold_percent: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    median_worst_drawdown_percent: Decimal,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RiskAssumption {
+    tier: WealthTier,
+    #[serde(with = "crate::accounts::jdecimal")]
+    expected_percent: Decimal,
+    #[serde(with = "crate::accounts::jdecimal")]
+    volatility_percent: Decimal,
+}
+
+/// ProjectionService.riskOutlook: the same base and plans as `project`, drawn over many random
+/// futures off the async runtime (a 40-year run is a few million draws).
+pub async fn risk_outlook(
+    conn: &mut DbHandle<'_>,
+    pyramid: &WealthPyramidResponse,
+    member_id: i64,
+    requested_years: i64,
+    today: NaiveDate,
+) -> AppResult<RiskOutlookResponse> {
+    let years = requested_years.clamp(MIN_YEARS, MAX_YEARS);
+    let mix = mix_of(pyramid).0;
+    let plans = plans_for(conn, member_id).await?;
+    tokio::task::spawn_blocking(move || simulate(&mix, &plans, month_of(today), years))
+        .await
+        .map_err(AppError::internal)
+}
+
+fn simulate(mix: &[Decimal; 5], plans: &[Plan], start: Month, years: i64) -> RiskOutlookResponse {
+    let months = years as usize * 12;
+    let mut sources = Vec::new();
+    for tier in INVESTABLE {
+        let held = mix[index(tier)].to_f64().unwrap_or_default();
+        if held <= 0.0 {
+            continue;
+        }
+        sources.push(monte_carlo::Source {
+            tier,
+            annual_percent: to_f64(adjust(tier_rate(tier), tier, Decimal::ZERO)),
+            start: held,
+            monthly: 0.0,
+            active: vec![false; months + 1],
+        });
+    }
+    for plan in plans.iter().filter(|p| INVESTABLE.contains(&p.tier)) {
+        let active = (0..=months)
+            .map(|m| m > 0 && plan.active_in(start + m as Month))
+            .collect();
+        // Same floor as the reference curve: a negative stated rate on a risky tier is read as 0 %.
+        sources.push(monte_carlo::Source {
+            tier: plan.tier,
+            annual_percent: to_f64(adjust(plan.annual_percent, plan.tier, Decimal::ZERO)),
+            start: 0.0,
+            monthly: to_f64(plan.monthly),
+            active,
+        });
+    }
+    let horizon = years as usize;
+    let result = monte_carlo::run(&sources, horizon, monte_carlo::PATHS, RISK_SEED);
+    let eur = |v: f64| scale2(value_of(v).unwrap_or_default());
+    let percent = |share: f64| set_scale(value_of(share * 100.0).unwrap_or_default(), 1, HALF_UP);
+    let points = (0..=horizon)
+        .map(|y| RiskBand {
+            date: end_of_month(start + 12 * y as Month),
+            p10_eur: eur(result.percentile(y, 10.0)),
+            p25_eur: eur(result.percentile(y, 25.0)),
+            p50_eur: eur(result.percentile(y, 50.0)),
+            p75_eur: eur(result.percentile(y, 75.0)),
+            p90_eur: eur(result.percentile(y, 90.0)),
+            contributed_eur: eur(result.contributed[y]),
+        })
+        .collect();
+    let summary = RiskSummary {
+        p5_eur: eur(result.percentile(horizon, 5.0)),
+        below_contributed_percent: percent(result.share_below_contributed()),
+        drawdown_percent: percent(result.share_with_drawdown()),
+        drawdown_threshold_percent: percent(monte_carlo::DRAWDOWN_THRESHOLD),
+        median_worst_drawdown_percent: percent(result.median_worst_drawdown()),
+    };
+    let assumptions = INVESTABLE
+        .iter()
+        .map(|tier| RiskAssumption {
+            tier: *tier,
+            expected_percent: tier_rate(*tier),
+            // BigDecimal.valueOf(16.0) is 16.0, scale 1.
+            volatility_percent: set_scale(
+                value_of(monte_carlo::volatility(*tier)).unwrap_or_default(),
+                1,
+                HALF_UP,
+            ),
+        })
+        .collect();
+    let base = INVESTABLE
+        .iter()
+        .fold(Decimal::ZERO, |acc, t| sat_add(acc, mix[index(*t)]));
+    RiskOutlookResponse {
+        base_value_eur: scale2(base),
+        years,
+        paths: monte_carlo::PATHS,
+        points,
+        summary,
+        assumptions,
+    }
+}
+
+fn to_f64(value: Decimal) -> f64 {
+    value.to_f64().unwrap_or_default()
+}
+
+/// The starting mix by tier and each tier's target, as the pyramid gives them.
+fn mix_of(pyramid: &WealthPyramidResponse) -> ([Decimal; 5], [Option<Decimal>; 5]) {
+    let mut mix = [Decimal::ZERO; 5];
+    mix[index(WealthTier::SafetyNet)] = pyramid.safety_net.value_eur;
+    let mut targets: [Option<Decimal>; 5] = [None; 5];
+    for line in &pyramid.tiers {
+        mix[index(line.tier)] = line.value_eur;
+        targets[index(line.tier)] = Some(line.target_percent);
+    }
+    (mix, targets)
 }
 
 fn index(tier: WealthTier) -> usize {

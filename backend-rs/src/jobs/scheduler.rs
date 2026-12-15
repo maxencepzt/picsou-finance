@@ -204,6 +204,10 @@ pub async fn refresh_prices(state: &AppState) -> AppResult<()> {
     if crypto_tickers.is_empty() && other_tickers.is_empty() && isins.is_empty() {
         return Ok(());
     }
+    // The benchmark ETFs, held or not: this pass records today's row in price_snapshot, which is
+    // what keeps GET /api/analysis/benchmark growing without a GET ever writing. After the return
+    // above on purpose: an empty instance has no performance to compare.
+    other_tickers.extend(crate::accounts::analysis::performance::BenchmarkKey::tickers());
 
     tracing::debug!(
         "Refreshing prices for {} crypto and {} other tickers",

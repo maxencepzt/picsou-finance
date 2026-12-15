@@ -78,9 +78,13 @@ GET	/api/amundi/status	AmundiController	status
 POST	/api/amundi/sync	AmundiController	sync
 GET	/api/analysis/allocation-targets	AnalysisController	targets
 PUT	/api/analysis/allocation-targets	AnalysisController	replaceTargets
+GET	/api/analysis/benchmark	AnalysisController	benchmark
 GET	/api/analysis/diversification	AnalysisController	diversification
 GET	/api/analysis/essential-expenses/estimate	AnalysisController	expenseEstimate
+GET	/api/analysis/fees	AnalysisController	fees
+GET	/api/analysis/performance	AnalysisController	performance
 GET	/api/analysis/projection	AnalysisController	projection
+GET	/api/analysis/projection/risk	AnalysisController	projectionRisk
 GET	/api/analysis/pyramid	AnalysisController	pyramid
 POST	/api/analysis/security-profiles/refresh	AnalysisController	refreshSecurityProfiles
 POST	/api/auth/activate/{token}	AuthController	activate

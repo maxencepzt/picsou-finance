@@ -6,6 +6,11 @@ const ALLOWED: &[&str] = &[
     // ProjectionService.monthlyRate: Java computes (1 + r)^(1/12) - 1 with Math.pow on a double
     // and reads it back through BigDecimal.valueOf; only the same double reproduces its digits.
     "src/accounts/analysis/projection.rs",
+    // PerformanceCalculator / Xirr: TWR, volatility and XIRR are statistics (sqrt, pow, bisection)
+    // Java ran on doubles; every figure leaves rounded into a Decimal.
+    "src/accounts/analysis/performance.rs",
+    // MonteCarloSimulator: millions of log-normal draws per request; probabilities, not amounts.
+    "src/accounts/analysis/monte_carlo.rs",
     // An XLSX numeric cell is an IEEE double (POI's BigDecimal.doubleValue()); written, never read.
     "src/transfer/account_export/cell.rs",
 ];

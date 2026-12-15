@@ -162,12 +162,12 @@ the backend.
 The four scenario curves compound at a steady rate: none of them ever has a bad year, and none
 says how likely it is. The card's **Risk** tab (`RiskOutlook.tsx`, `GET
 /api/analysis/projection/risk?years=`) draws the same base and the same plans over 4 000 random
-futures, month by month. The endpoint is fork-only: the Java backend ran the simulation, and its
-Rust port is pending, so the tab shows its retry state until it lands.
+futures, month by month (`risk_outlook` in `projection.rs`, simulation in `monte_carlo.rs`), off
+the async runtime (`spawn_blocking`): a 40-year run is about four million draws.
 
 - **Model.** Equities and crypto take a log-normal monthly return whose expected value is the
   tier's rate (or the plan's stated rate), with a long-run volatility of 16 % and 60 %
-  (`VOLATILITY`) and a 0.4 correlation between them: one market per month, so every equity pot
+  (`monte_carlo::volatility`) and a 0.4 correlation between them: one market per month, so every equity pot
   takes the same shock. The cushion compounds steadily, as in the scenarios. The mean path is
   therefore the reference curve; the median sits below it by the volatility drag. With crypto's 60 %
   volatility that drag is large (log drift ≈ −10.8 %/year at 7.5 %): a crypto-heavy portfolio
@@ -180,7 +180,10 @@ Rust port is pending, so the tab shows its retry state until it lands.
   without the monthly flows), so fresh money cannot hide part of a crash. The screen states these in words ("8 in 10 futures", "in the worst 5 %")
   and names the volatility of each tier it rests on.
 - **Fixed seed.** The same portfolio gives the same odds on every load, so a figure that moves
-  means the portfolio moved.
+  means the portfolio moved. The generator is Java's `SplittableRandom` stream (SplitMix64, seed
+  `20261107`) with Marsaglia's polar method for the normal draws: stable across builds and crate
+  versions, but not Java's ziggurat, so the Rust figures differ from the Java ones by the sampling
+  noise (about 1 % on the percentiles).
 - **Rounded on screen** to the thousand: odds over decades do not deserve euros and cents.
 - **Horizon.** One editable field, 10 years by default, any value from 1 to 40
   (`HorizonField` in `ProjectionSection.tsx`), applied on Enter or blur so typing 25 does not
@@ -447,7 +450,7 @@ the form warns when the end date it holds has already passed.
 - `backend-rs/src/accounts/analysis/projection.rs`
 - `backend-rs/src/accounts/analysis/inflow.rs` — detected monthly investment inflow suggestion
 - `frontend/src/pages/analysis/projection-inflow.ts` — suggestion threshold and prefill URL helpers
-- Risk tab (Monte-Carlo): `GET /api/analysis/projection/risk` is fork-only; the Java backend served it and its Rust port is pending
+- `backend-rs/src/accounts/analysis/projection.rs` (`risk_outlook`), `monte_carlo.rs` — the risk tab's Monte-Carlo fan
 - `GoalAllocation.java`
 - `backend-rs/migrations/V85__goal_recurring_investment.sql`,
   `V89__goal_allocation.sql`
@@ -544,10 +547,13 @@ after.
 
 ## Tests
 
-- `MonteCarloSimulatorTest` — a passbook has one future, the same seed draws the same futures,
-  equities spread around their rate with the median below the mean, a plan pays only while active
-- `ProjectionServiceTest` (risk outlook) — same base as the scenarios, ordered percentiles and
-  contributions, the same answer on every load
+- `backend-rs/src/accounts/analysis/monte_carlo.rs` (unit) — the generator is Java's
+  `SplittableRandom` stream, a passbook has one future, the same seed draws the same futures,
+  equities spread around their rate with the median below the mean, a plan pays only while active,
+  fresh money does not hide a fall
+- `backend-rs/tests/integration/accounts/analysis_performance.rs` (risk outlook) — same base as the
+  scenarios, ordered percentiles and contributions, the same answer on every load, horizon clamped
+  to 1–40, a negative risky rate floored like the reference curve
 - `RiskOutlook.test.tsx` — the horizon is forwarded, the four figures are stated, only tiers that
   swing are named, nothing renders before the answer
 - `GoalServiceTest` — the 20 savings-target cases unchanged, plus: a recurring plan reports its
