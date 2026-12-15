@@ -455,6 +455,11 @@ that already carries one; see [the feature notes](../../docs/features/bank-logos
 **not** `createdAt`, which dates the Picsou row: a PEA opened in 2014 and typed in last month has
 a decade between the two, and the five-year tax clock runs from the former.
 
+`depositCeiling` is a PEA's contribution ceiling as the member states it, omitted when unset (the
+frontend then applies the legal default, 150 000 €). `investedEur` is the account's cost basis in
+EUR, the same figure as `investedAmount` in the history, sent for a `PEA` only: its ceiling gauge
+measures contributions against it. Both are fork-only.
+
 ---
 
 #### `GET /api/accounts/{id}`
@@ -484,6 +489,7 @@ a decade between the two, and the five-year tax clock runs from the former.
 | `ticker` | `string` | max 20 | Ticker for price lookup (optional) |
 | `logoKey` | `string` | `^[a-z0-9-]{1,32}$` | Bundled frontend logo to show, e.g. `"ledger"` (optional). Honoured only on a `CRYPTO` account that already stores a key, i.e. an on-chain wallet — ignored on `POST` and on any other account, so a key can be swapped but never attached. Omitting it on `PUT` keeps the stored value: it is never cleared by a client that doesn't know about it |
 | `openedAt` | `string` | @PastOrPresent, ISO-8601 date | When the wrapper was opened (optional). Relevant to the types whose taxation turns on the plan's age — a PEA at five years, an assurance-vie at eight. **Omitting it on `PUT` keeps the stored value**, for the same reason as `logoKey`: the MCP `update_account` tool has no such parameter, and treating null as "clear" would erase the date on any unrelated update. It can therefore be changed but not blanked |
+| `depositCeiling` | `number` | > 0, at most 18 integer digits and 2 decimals | A PEA's contribution ceiling (optional). **Omitting it, or null, on `PUT` keeps the stored value**, like `openedAt` |
 
 **Response `201` — `AccountResponse`.**
 

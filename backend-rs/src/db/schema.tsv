@@ -17,6 +17,7 @@ column	account	created_at	timestamptz
 column	account	currency	varchar
 column	account	current_balance	numeric
 column	account	deleted_at	timestamp
+column	account	deposit_ceiling	numeric
 column	account	external_account_id	varchar
 column	account	hidden	bool
 column	account	iban	varchar

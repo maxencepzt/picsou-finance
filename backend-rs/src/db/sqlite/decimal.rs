@@ -394,6 +394,7 @@ pub fn pg_numeric_column_scale(sql: &str, col_name: &str) -> Option<u32> {
         | "expected_amount"
         | "previous_amount"
         | "ceiling"
+        | "deposit_ceiling"
         | "tax_rate_pct" => Some(2),
 
         // Disambiguated columns (different PostgreSQL scales across tables)
