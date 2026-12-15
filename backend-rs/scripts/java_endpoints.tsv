@@ -309,6 +309,7 @@ DELETE	/api/sofidy/session	SofidyController	clear
 GET	/api/sofidy/status	SofidyController	status
 POST	/api/sofidy/sync	SofidyController	sync
 GET	/api/spending/by-category	SpendingController	byCategory
+GET	/api/spending/by-merchant	SpendingController	byMerchant
 GET	/api/spending/category/{categoryId}	SpendingController	categoryDetail
 POST	/api/sync/complete	SyncController	complete
 GET	/api/sync/countries	SyncController	listCountries

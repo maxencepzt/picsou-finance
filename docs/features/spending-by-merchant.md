@@ -1,6 +1,6 @@
 # Feature: Spending by merchant
 
-> Last updated: 2026-11-03
+> Last updated: 2026-12-15
 
 ## Context
 
@@ -11,22 +11,21 @@ often answered by a shop name. This endpoint ranks the same expenses by merchant
 
 `GET /api/spending/by-merchant?period=CYCLE&anchor=2026-11-03&limit=10` (`limit` clamped to 1..25).
 
-`CashflowFlowService.spendingByMerchant` uses the same two private helpers as
-`spendingByCategory`:
+`flow::spending_by_merchant` reads exactly what `spending_by_category` reads:
 
-- `range(memberId, period, anchor)` — the pay cycle containing the anchor, or Jan 1 → anchor for
-  `YTD` (see [budget.md](./budget.md));
-- `expenses(memberId, range)` — `findByMemberIdAndDateBetween` (owned, non-hidden accounts), minus
-  transfer-kind categories and every non-negative amount. Both breakdowns read this one helper,
+- `cycle::range(period, anchor, cycle_start_day)` — the pay cycle containing the anchor, or
+  Jan 1 → anchor for `YTD` (see [budget.md](./budget.md));
+- `repo::movements(.., Selection::All)` (owned, non-hidden accounts, no budget-neutral row,
+  amounts in EUR) filtered by `expenses`: no transfer-kind category and no non-negative amount. Both breakdowns read this one helper,
   so the by-merchant `total` always equals the by-category `totalExpense`.
 
 Merchant identity, first match wins:
 
-1. `merchantBrandId` → key `brand:<id>`; label and logo domain from `MerchantKnowledgeBase`
+1. `merchantBrandId` → key `brand:<id>`; label and logo domain from the merchant `KnowledgeBase`
    (falls back to the row's `merchantLabel` when the id is no longer in the base);
-2. `merchantLabel` → key `label:<MerchantNormalizer.matchKey(label)>` (lower-case, accents and
+2. `merchantLabel` → key `label:<merchants::match_key(label)>` (lower-case, accents and
    apostrophes stripped);
-3. otherwise `MerchantNormalizer.normalize(counterparty, description)` — the categorizer's own
+3. otherwise `merchants::normalize(counterparty, description)` — the categorizer's own
    cleaning ("CB SNCF 1234 01/02" → "Sncf") — under the same `label:` key.
 
 A label row and a counterparty row that clean to the same key are one merchant; the first row
@@ -36,7 +35,7 @@ listed or not.
 
 `logoUrl` is `/api/merchants/<id>/logo` — the proxy `MerchantAvatar` already uses — only for a
 brand with a logo domain and when the member enabled logo fetching
-(`BudgetSettingsService.logoFetchEnabled`); otherwise null.
+(`settings::logo_fetch_enabled`); otherwise null.
 
 ```json
 { "from": "2026-10-25", "to": "2026-11-24", "total": 1834.2,
@@ -55,9 +54,10 @@ count and a share bar; `total` minus the listed amounts is the "other merchants"
 
 ### Key files
 
-- Backend: `GET /api/spending/by-merchant` was written for the Java backend (cash-flow range and
-  expenses shared with the by-category view, merchant names normalized and matched against the
-  merchant knowledge base); its port to the Rust backend (`backend-rs/`) is pending.
+- `backend-rs/src/budget/flow.rs` — `spending_by_merchant`, the `expenses` filter shared with
+  `spending_by_category`
+- `backend-rs/src/budget/repo.rs` — `movements` also reads the merchant fields
+- `backend-rs/src/ledger/merchants.rs` — `normalize`, `match_key`, `KnowledgeBase`
 - `frontend/src/pages/budget/TopMerchantsCard.tsx` — the overview card
 
 ## Technical choices
@@ -79,9 +79,10 @@ count and a share bar; `total` minus the listed amounts is the "other merchants"
 
 ## Tests
 
-- `CashflowFlowServiceTest` (`spendingByMerchant_*`) — brand vs label vs counterparty vs
-  description keys, normalisation merge, percent shares, logo opt-in, exclusions identical to
-  by-category, limit clamp with the full total, YTD window.
+- `tests/integration/budget.rs` (`spending_by_merchant_*`) — brand vs label vs counterparty keys,
+  normalisation merge, percent shares, logo opt-in, exclusions and window identical to
+  by-category (hidden account, budget-neutral, transfer, credit), limit clamp with the full
+  total, bad `limit` → 400.
 
 ## Links
 

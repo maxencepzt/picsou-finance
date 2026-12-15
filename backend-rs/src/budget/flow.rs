@@ -18,6 +18,7 @@ use crate::auth::Auth;
 use crate::error::AppResult;
 use crate::http::json::Path;
 use crate::ledger::manual_transactions::TransactionResponse;
+use crate::ledger::merchants;
 use crate::ledger::model::{Account, AssetClass, Category};
 use crate::routes::Routes;
 
@@ -29,6 +30,7 @@ pub fn register(routes: &mut Routes) {
     routes
         .get("/api/cashflow/flow", flow_handler)
         .get("/api/spending/by-category", by_category_handler)
+        .get("/api/spending/by-merchant", by_merchant_handler)
         .get(
             "/api/spending/category/{categoryId}",
             category_detail_handler,
@@ -560,13 +562,7 @@ pub async fn spending_by_category(
     let (rows, refs) = repo::movements(state, member_id, from, to, Selection::All).await?;
     let mut expense = Tally::default();
     let mut total = Decimal::ZERO;
-    for tx in &rows {
-        if !refs.accounts.contains_key(&tx.account_id)
-            || tx.is_transfer(&refs)
-            || !negative(tx.amount)
-        {
-            continue;
-        }
+    for tx in expenses(&rows, &refs) {
         let magnitude = jdec::negate(tx.amount);
         total += magnitude;
         expense.add(tx.category(&refs), magnitude);
@@ -607,6 +603,133 @@ pub async fn spending_by_category(
         to,
         total_expense: total,
         categories,
+    })
+}
+
+/// The period's spending rows: debits of a known account that are not transfers. The one
+/// definition both ranked breakdowns read, so the by-merchant total equals the by-category one.
+fn expenses<'a>(rows: &'a [Movement], refs: &'a Refs) -> impl Iterator<Item = &'a Movement> {
+    rows.iter().filter(|tx| {
+        refs.accounts.contains_key(&tx.account_id) && !tx.is_transfer(refs) && negative(tx.amount)
+    })
+}
+
+/// Every key is always written: `logoUrl` is null rather than absent.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MerchantSpend {
+    /// `brand:<id>` for a recognised brand, else `label:<match key>`.
+    pub key: String,
+    pub label: String,
+    pub logo_url: Option<String>,
+    #[serde(with = "jdec")]
+    pub amount: Decimal,
+    pub count: i32,
+    /// A percentage of the window's total (0-100), unlike by-category's fraction.
+    #[serde(with = "jdec")]
+    pub share: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MerchantSpendingResponse {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// Every expense of the window, listed merchant or not.
+    #[serde(with = "jdec")]
+    pub total: Decimal,
+    pub merchants: Vec<MerchantSpend>,
+}
+
+const MIN_MERCHANTS: i32 = 1;
+const MAX_MERCHANTS: i32 = 25;
+
+/// The by-category rows grouped by merchant: the matched brand first, else the match key of the
+/// merchant label, else of the cleaned counterparty (or description, the categorizer's fallback).
+pub async fn spending_by_merchant(
+    state: &AppState,
+    member_id: i64,
+    period: CashflowPeriod,
+    today: NaiveDate,
+    limit: i32,
+) -> AppResult<MerchantSpendingResponse> {
+    let day = settings::cycle_start_day(&state.db, member_id).await?;
+    let (from, to) = cycle::range(period, today, day);
+    let (rows, refs) = repo::movements(state, member_id, from, to, Selection::All).await?;
+    let kb = state.ledger.knowledge_base(&state.db).await?;
+    // (merchant, has a logo domain); the first row seen names the merchant.
+    let mut by_key: HashMap<String, (MerchantSpend, bool)> = HashMap::new();
+    let mut total = Decimal::ZERO;
+    for tx in expenses(&rows, &refs) {
+        let magnitude = jdec::negate(tx.amount);
+        total += magnitude;
+        let (key, label, has_logo) = match tx.merchant_brand_id {
+            Some(id) => {
+                let brand = kb.find_by_id(id);
+                let label = brand
+                    .map(|b| b.display_name.clone())
+                    .or_else(|| tx.merchant_label.clone())
+                    .unwrap_or_default();
+                let has_logo = brand
+                    .and_then(|b| b.logo_domain.as_deref())
+                    .is_some_and(|d| !d.trim().is_empty());
+                (format!("brand:{id}"), label, has_logo)
+            }
+            None => {
+                let label = match tx.merchant_label.as_deref().map(str::trim) {
+                    Some(l) if !l.is_empty() => l.to_owned(),
+                    _ => merchants::normalize(tx.counterparty.as_deref(), Some(&tx.description)),
+                };
+                (
+                    format!("label:{}", merchants::match_key(&label)),
+                    label,
+                    false,
+                )
+            }
+        };
+        let entry = by_key.entry(key.clone()).or_insert_with(|| {
+            let spend = MerchantSpend {
+                key,
+                label,
+                logo_url: None,
+                amount: Decimal::ZERO,
+                count: 0,
+                share: Decimal::ZERO,
+            };
+            (spend, has_logo)
+        });
+        entry.0.amount += magnitude;
+        entry.0.count += 1;
+    }
+    let logos = by_key.values().any(|(_, has_logo)| *has_logo)
+        && settings::logo_fetch_enabled(&state.db, member_id).await?;
+    let mut ranked: Vec<(MerchantSpend, bool)> = by_key.into_values().collect();
+    ranked.sort_by(|(a, _), (b, _)| b.amount.cmp(&a.amount).then_with(|| a.key.cmp(&b.key)));
+    ranked.truncate(limit.clamp(MIN_MERCHANTS, MAX_MERCHANTS) as usize);
+    let merchants = ranked
+        .into_iter()
+        .map(|(mut m, has_logo)| {
+            // The opt-in proxy MerchantAvatar already loads; logos off means no URL at all.
+            if logos && has_logo {
+                m.logo_url = m
+                    .key
+                    .strip_prefix("brand:")
+                    .map(|id| format!("/api/merchants/{id}/logo"));
+            }
+            m.share = crate::ledger::decimal::divide(
+                m.amount * Decimal::ONE_HUNDRED,
+                total,
+                2,
+                crate::ledger::decimal::HALF_UP,
+            );
+            m
+        })
+        .collect();
+    Ok(MerchantSpendingResponse {
+        from,
+        to,
+        total,
+        merchants,
     })
 }
 
@@ -725,6 +848,18 @@ async fn by_category_handler(
     let (period, anchor) = params.period_and_anchor(state.clock.today())?;
     Ok(axum::Json(
         spending_by_category(&state, auth.member_id, period, anchor).await?,
+    ))
+}
+
+async fn by_merchant_handler(
+    State(state): State<AppState>,
+    auth: Auth,
+    params: Params,
+) -> AppResult<axum::Json<MerchantSpendingResponse>> {
+    let (period, anchor) = params.period_and_anchor(state.clock.today())?;
+    let limit = params.or_default("limit", 10)?;
+    Ok(axum::Json(
+        spending_by_merchant(&state, auth.member_id, period, anchor, limit).await?,
     ))
 }
 

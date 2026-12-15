@@ -440,6 +440,27 @@ has two snapshots.
 
 ---
 
+#### `GET /api/spending/by-merchant`
+
+- **Auth:** Required
+- **Query:** `period` (`CYCLE` default, or `YTD`), `anchor` (ISO date, default today), `limit`
+  (int, default 10, clamped to 1–25)
+
+The expenses of `/api/spending/by-category` (same window and exclusions: hidden accounts,
+budget-neutral rows, transfer categories, credits) grouped by merchant: `brand:<id>` for a matched
+brand, else `label:<match key>` of the merchant label or the cleaned counterparty / description.
+`total` covers every expense, listed or not; `share` is a percentage of it (0–100). `logoUrl` is
+the brand logo proxy only when the member enabled logo fetching, else null.
+
+**Response `200` — `MerchantSpendingResponse`:**
+```json
+{ "from": "2026-10-25", "to": "2026-11-24", "total": 1834.20,
+  "merchants": [{ "key": "brand:12", "label": "Carrefour", "logoUrl": null,
+                  "amount": 412.30, "count": 7, "share": 22.48 }] }
+```
+
+---
+
 ### 3. Accounts — `/api/accounts`
 
 #### `GET /api/accounts`
