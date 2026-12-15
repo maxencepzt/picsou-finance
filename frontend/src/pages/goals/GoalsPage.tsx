@@ -1,17 +1,18 @@
-import { useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useRef, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useGoals, useCreateGoal, useUpdateGoal, useDeleteGoal } from '@/features/goals/hooks'
 import { useAccounts } from '@/features/accounts/hooks'
 import { useMemberProfile } from '@/features/profile/hooks'
 import { AllocationPicker } from './AllocationPicker'
-import { allocatedTotal, hasIncompleteAllocations, isActiveThisMonth } from './plan-math'
+import { allocatedTotal, hasIncompleteAllocations, planStatus, type PlanStatus } from './plan-math'
 import { SavingsRateCard } from './SavingsRateCard'
 import { GoalsKpiRow } from './GoalsKpiRow'
 import { GoalTrajectory } from './GoalTrajectory'
 import { RecurringPlanStats } from './RecurringPlanStats'
 import { Stat, StatusDot } from './Stat'
 import { goalStatus } from './goal-stats'
+import { parseGoalEditParam, parseRecurringGoalPrefill } from '@/pages/analysis/projection-inflow'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { ErrorState } from '@/components/shared/ErrorState'
@@ -25,7 +26,8 @@ import { Input } from '@/components/ui/input'
 import { NumericInput } from '@/components/shared/NumericInput'
 import { SegmentedControl } from '@/components/shared/SegmentedControl'
 import { DateInput } from '@/components/shared/DateInput'
-import { formatLocalDate, formatPercent, parseAmount } from '@/lib/utils'
+import { formatApiError } from '@/lib/errors'
+import { formatLocalDate, formatPercent, parseAmount, toLocalIsoDate } from '@/lib/utils'
 import { useMoney } from '@/hooks/use-money'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
@@ -66,6 +68,7 @@ const emptyForm = {
 export function GoalsPage() {
   const { t } = useTranslation()
   const navigate = useNavigate()
+  const [searchParams, setSearchParams] = useSearchParams()
 
   const { data: goals, isLoading, isError, refetch } = useGoals()
   const { data: accounts } = useAccounts()
@@ -74,24 +77,48 @@ export function GoalsPage() {
   const updateGoal = useUpdateGoal()
   const deleteGoal = useDeleteGoal()
 
-  const [showForm, setShowForm] = useState(false)
+  const [showForm, setShowForm] = useState(() => parseRecurringGoalPrefill(searchParams).open)
   const [editingGoal, setEditingGoal] = useState<GoalProgress | null>(null)
   const [deleteId, setDeleteId] = useState<number | null>(null)
-  const [form, setForm] = useState(emptyForm)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
+  const [formError, setFormError] = useState<string | null>(null)
   const [detailGoalId, setDetailGoalId] = useState<number | null>(null)
+  const formSessionRef = useRef(0)
+  const [form, setForm] = useState(() => {
+    const prefill = parseRecurringGoalPrefill(searchParams)
+    if (!prefill.open) return emptyForm
+    return {
+      ...emptyForm,
+      type: 'RECURRING_INVESTMENT' as GoalType,
+      monthlyAmount: prefill.monthlyAmount,
+      accountIds: prefill.accountIds,
+    }
+  })
+  // `?edit=<id>`, from the projection or goal detail page: open that goal's form once loaded.
+  const [pendingEditId, setPendingEditId] = useState(() => parseGoalEditParam(searchParams))
   // Lazy initializer, not a bare `new Date()` in render: the React Compiler's `purity` rule
   // forbids reading the clock while rendering, and a date that changed every render would
   // re-evaluate which plans are running on every keystroke.
-  const [today] = useState(() => new Date().toISOString().slice(0, 10))
+  const [today] = useState(() => toLocalIsoDate())
+
+  // Only keep account IDs present in the loaded accounts list so an invalid or non-owned
+  // `accountId` query param never triggers a 404 holdings request or enables a doomed submit.
+  const loadedAccountIds = accounts ? new Set(accounts.map((a) => a.id)) : null
+  const validAccountIds = loadedAccountIds
+    ? form.accountIds.filter((id) => loadedAccountIds.has(id))
+    : []
 
   const openCreate = () => {
+    formSessionRef.current += 1
     setEditingGoal(null)
+    setFormError(null)
     setForm(emptyForm)
     setShowForm(true)
   }
 
   const openEdit = (goal: GoalProgress) => {
     setEditingGoal(goal)
+    setFormError(null)
     setForm({
       name: goal.name,
       type: goal.type,
@@ -107,13 +134,28 @@ export function GoalsPage() {
     setShowForm(true)
   }
 
+  if (pendingEditId != null && goals) {
+    setPendingEditId(null)
+    const target = goals.find((g) => g.id === pendingEditId)
+    if (target) openEdit(target)
+  }
+
   const closeForm = () => {
+    formSessionRef.current += 1
     setShowForm(false)
     setEditingGoal(null)
+    setFormError(null)
+    const linkParams = ['create', 'amount', 'accountId', 'edit']
+    if (linkParams.some((key) => searchParams.has(key))) {
+      const next = new URLSearchParams(searchParams)
+      for (const key of linkParams) next.delete(key)
+      setSearchParams(next, { replace: true })
+    }
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (validAccountIds.length === 0) return
     // The two shapes send different halves; the backend defaults an omitted type, but being
     // explicit here keeps the payload readable in the network tab.
     const recurring = form.type === 'RECURRING_INVESTMENT'
@@ -133,31 +175,42 @@ export function GoalsPage() {
             // NaN would be a 422 on a field they cannot see.
             .filter((a) => Number.isFinite(a.monthlyAmount) && a.monthlyAmount > 0)
         : [],
-      accountIds: form.accountIds,
+      accountIds: validAccountIds,
     }
-    if (editingGoal) {
-      await updateGoal.mutateAsync({ id: editingGoal.id, data })
-    } else {
-      await createGoal.mutateAsync(data)
+    const session = ++formSessionRef.current
+    setFormError(null)
+    try {
+      if (editingGoal) {
+        await updateGoal.mutateAsync({ id: editingGoal.id, data })
+      } else {
+        await createGoal.mutateAsync(data)
+      }
+      if (formSessionRef.current !== session) return
+      closeForm()
+    } catch (err) {
+      if (formSessionRef.current !== session) return
+      setFormError(formatApiError(err, t))
     }
-    closeForm()
   }
 
   const toggleAccount = (id: number) => {
     setForm((f) => {
+      const current = loadedAccountIds
+        ? f.accountIds.filter((a) => loadedAccountIds.has(a))
+        : []
       // A recurring plan funds exactly one account — the backend refuses more, so the picker
       // behaves like a radio group rather than letting the user build an invalid request.
       if (f.type === 'RECURRING_INVESTMENT') {
         // The split names positions of the funded account, so changing that account invalidates
         // every line: keeping them would post tickers the new account does not hold, and the
         // backend answers 400.
-        return { ...f, accountIds: f.accountIds.includes(id) ? [] : [id], allocations: [] }
+        return { ...f, accountIds: current.includes(id) ? [] : [id], allocations: [] }
       }
       return {
         ...f,
-        accountIds: f.accountIds.includes(id)
-          ? f.accountIds.filter((a) => a !== id)
-          : [...f.accountIds, id],
+        accountIds: current.includes(id)
+          ? current.filter((a) => a !== id)
+          : [...current, id],
       }
     })
   }
@@ -175,10 +228,14 @@ export function GoalsPage() {
   const incompleteAllocations =
     form.type === 'RECURRING_INVESTMENT' && hasIncompleteAllocations(form.allocations)
 
-  const handleConfirmDelete = () => {
-    if (deleteId != null) {
-      deleteGoal.mutate(deleteId)
+  const handleConfirmDelete = async () => {
+    if (deleteId == null) return
+    setDeleteError(null)
+    try {
+      await deleteGoal.mutateAsync(deleteId)
       setDeleteId(null)
+    } catch (err) {
+      setDeleteError(formatApiError(err, t))
     }
   }
 
@@ -198,7 +255,13 @@ export function GoalsPage() {
   // Two shapes, two sections: a savings target has a percentage and a deadline, a recurring plan
   // has neither, and one list would have to render an empty progress bar for half its rows.
   const savingsTargets = goalList.filter((g) => g.type !== 'RECURRING_INVESTMENT')
-  const recurringPlans = goalList.filter((g) => g.type === 'RECURRING_INVESTMENT')
+  // Running plans first: an ended one stays on the page as a record, below what is paying in.
+  const statusOrder: Record<PlanStatus, number> = { active: 0, upcoming: 1, ended: 2 }
+  const recurringPlans = goalList
+    .filter((g) => g.type === 'RECURRING_INVESTMENT')
+    .sort((a, b) => statusOrder[planStatus(a, today)] - statusOrder[planStatus(b, today)])
+  const endDateHasPassed =
+    form.type === 'RECURRING_INVESTMENT' && form.endDate !== '' && form.endDate.slice(0, 7) < today.slice(0, 7)
 
   return (
     <div className="space-y-6">
@@ -233,7 +296,10 @@ export function GoalsPage() {
                   goal={goal}
                   today={today}
                   onEdit={() => openEdit(goal)}
-                  onDelete={() => setDeleteId(goal.id)}
+                  onDelete={() => {
+                    setDeleteError(null)
+                    setDeleteId(goal.id)
+                  }}
                   onCalendar={() => navigate(`/goals/${goal.id}/calendar`)}
                   onOpenDetail={() => setDetailGoalId(goal.id)}
                 />
@@ -256,7 +322,10 @@ export function GoalsPage() {
                   goal={goal}
                   today={today}
                   onEdit={() => openEdit(goal)}
-                  onDelete={() => setDeleteId(goal.id)}
+                  onDelete={() => {
+                    setDeleteError(null)
+                    setDeleteId(goal.id)
+                  }}
                 />
               ))}
               {/* What the plans add up to against income: a cell of the grid, not a full-width band. */}
@@ -378,10 +447,16 @@ export function GoalsPage() {
                       id="goal-end"
                       value={form.endDate}
                       onChange={(iso) => setForm((f) => ({ ...f, endDate: iso }))}
+                      aria-describedby={endDateHasPassed ? 'goal-end-past' : undefined}
                     />
                   </div>
                 </div>
                 <p className="text-sm text-muted-foreground">{t('goals.recurringHint')}</p>
+                {endDateHasPassed && (
+                  <p id="goal-end-past" className="text-sm text-destructive">
+                    {t('goals.endDatePast')}
+                  </p>
+                )}
               </>
             )}
 
@@ -395,7 +470,7 @@ export function GoalsPage() {
                   >
                     <input
                       type="checkbox"
-                      checked={form.accountIds.includes(a.id)}
+                      checked={validAccountIds.includes(a.id)}
                       onChange={() => toggleAccount(a.id)}
                       className="size-4 shrink-0 rounded accent-primary"
                     />
@@ -413,11 +488,17 @@ export function GoalsPage() {
 
             {form.type === 'RECURRING_INVESTMENT' && (
               <AllocationPicker
-                accountId={form.accountIds[0] ?? null}
+                accountId={validAccountIds[0] ?? null}
                 monthlyAmount={monthlyAmountValue}
                 allocations={form.allocations}
                 onChange={(allocations) => setForm((f) => ({ ...f, allocations }))}
               />
+            )}
+
+            {formError && (
+              <p role="alert" className="text-sm text-destructive">
+                {formError}
+              </p>
             )}
 
             <DialogFooter>
@@ -429,7 +510,7 @@ export function GoalsPage() {
                 disabled={
                   createGoal.isPending ||
                   updateGoal.isPending ||
-                  form.accountIds.length === 0 ||
+                  validAccountIds.length === 0 ||
                   overAllocated ||
                   incompleteAllocations
                 }
@@ -447,9 +528,17 @@ export function GoalsPage() {
       {/* Delete confirm dialog */}
       <ConfirmDialog
         open={deleteId != null}
-        onOpenChange={(open) => { if (!open) setDeleteId(null) }}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeleteId(null)
+            setDeleteError(null)
+          }
+        }}
         title={t('goals.deleteGoal')}
-        description={t('goals.deleteGoal')}
+        description={t('goals.deleteGoalConfirm', {
+          name: goals?.find((g) => g.id === deleteId)?.name ?? '',
+        })}
+        error={deleteError ?? undefined}
         onConfirm={handleConfirmDelete}
         loading={deleteGoal.isPending}
         variant="destructive"
@@ -500,11 +589,11 @@ function RecurringPlanCard({
   const share = (amount: number) => (monthlyAmount > 0 ? (amount / monthlyAmount) * 100 : 0)
   const color = (i: number) => `var(--slice-${(i % 10) + 1})`
 
-  const state = isActiveThisMonth(goal, today)
-    ? { label: t('goals.card.active'), tone: 'gain' as const }
-    : goal.startDate != null && goal.startDate > today
-      ? { label: t('goals.card.upcoming'), tone: 'muted' as const }
-      : { label: t('common.done'), tone: 'muted' as const }
+  const state = ({
+    active: { label: t('goals.card.active'), tone: 'gain' },
+    upcoming: { label: t('goals.card.upcoming'), tone: 'muted' },
+    ended: { label: t('common.done'), tone: 'muted' },
+  } as const)[planStatus(goal, today)]
 
   return (
     <Card>

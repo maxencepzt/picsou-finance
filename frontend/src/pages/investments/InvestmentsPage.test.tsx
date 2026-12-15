@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { PortfolioLine } from '@/features/accounts/hooks'
 import type { Account, FeesSummary, Performance } from '@/types/api'
 
@@ -13,7 +13,12 @@ const lines: PortfolioLine[] = [
   { ...base, id: '2-IWDA', name: 'iShares World', ticker: 'IWDA', accountId: 2, accountName: 'CTO', accountType: 'COMPTE_TITRES', valueEur: 55, costBasisEur: 50, pnlEur: 5 },
   { ...base, id: 'cash-aggregated', name: 'Euros', ticker: 'EUR', isCash: true, accountId: null, accountName: 'Courant', accountType: 'CHECKING', valueEur: 999, costBasisEur: null, pnlEur: null },
 ]
-const year = new Date().getFullYear()
+const year = 2026
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-07-01T12:00:00Z'))
+})
+afterAll(() => vi.useRealTimers())
 
 vi.mock('@/features/accounts/hooks', () => ({
   usePortfolio: () => ({ data: lines, isLoading: false, isError: false }),
@@ -55,8 +60,10 @@ vi.mock('@/features/analysis/hooks', () => ({
 vi.mock('@/features/dashboard/hooks', () => ({ useNetWorthIntraday: () => ({ data: undefined }) }))
 // A non-EUR credit without a rate is left out of the total, not counted at par.
 vi.mock('@/features/dividends/hooks', () => ({ useReceivedDividends: () => ({ data: [{ amountEur: 6 }, { amountEur: null }, { amountEur: 3.6 }] }) }))
-vi.mock('@/features/history/hooks', () => ({ useHistory: () => ({ data: [] }) }))
-vi.mock('@/components/shared/NetWorthChart', () => ({ NetWorthChart: () => null }))
+const historyResult = vi.hoisted(() => ({ current: { data: [] as unknown[] | undefined, isFetching: false } }))
+const netWorthChartSpy = vi.hoisted(() => vi.fn<(props: { loading?: boolean }) => null>(() => null))
+vi.mock('@/features/history/hooks', () => ({ useHistory: () => historyResult.current }))
+vi.mock('@/components/shared/NetWorthChart', () => ({ NetWorthChart: netWorthChartSpy }))
 vi.mock('@/pages/analysis/DiversificationSection', () => ({ DiversificationSection: () => null }))
 vi.mock('react-i18next', () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'fr' } }) }))
 vi.mock('@/components/shared/CurrencyDisplay', () => ({
@@ -120,5 +127,12 @@ describe('InvestmentsPage', () => {
     // Only the fund with a TER is ranked; the share has none.
     expect(screen.getByText('iShares World', { selector: '.truncate.font-medium' })).toBeInTheDocument()
     expect(screen.getByText('investments.fees.brokerCount')).toBeInTheDocument()
+  })
+
+  it('shows the chart skeleton while the first history load runs', () => {
+    historyResult.current = { data: undefined, isFetching: true }
+    render(<MemoryRouter><InvestmentsPage /></MemoryRouter>)
+    expect(netWorthChartSpy.mock.calls.at(-1)?.[0].loading).toBe(true)
+    historyResult.current = { data: [], isFetching: false }
   })
 })

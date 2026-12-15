@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useEffectEvent, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Input } from '@/components/ui/input'
 import { useIsTouchDevice } from '@/hooks/use-touch-device'
@@ -10,10 +10,18 @@ interface DateInputProps {
   value: string
   /** Emits an ISO `yyyy-MM-dd` string, or `''` when cleared. */
   onChange: (iso: string) => void
+  /**
+   * Told whether what the field shows is a usable value (a real date, or empty), on mount and
+   * whenever that changes. `onChange` stays silent on text that does not parse, so `value` keeps
+   * the last good date; a form that saves `value` needs this to refuse saving while the field
+   * shows something else.
+   */
+  onValidityChange?: (valid: boolean) => void
   id?: string
   required?: boolean
   disabled?: boolean
   className?: string
+  'aria-describedby'?: string
 }
 
 /**
@@ -31,7 +39,16 @@ interface DateInputProps {
  * always follows the OS/browser locale), which is exactly why desktop needs the
  * text variant to honor the in-app `dd/mm/yyyy` vs `dd-mm-yyyy` setting.
  */
-export function DateInput({ value, onChange, id, required, disabled, className }: DateInputProps) {
+export function DateInput({
+  value,
+  onChange,
+  onValidityChange,
+  id,
+  required,
+  disabled,
+  className,
+  'aria-describedby': describedBy,
+}: DateInputProps) {
   const { t } = useTranslation()
   const isTouch = useIsTouchDevice()
   const dateFormat = useAppStore((s) => s.dateFormat)
@@ -63,6 +80,17 @@ export function DateInput({ value, onChange, id, required, disabled, className }
     if (!isOwnEcho) setText(value ? formatDate(value, getLocale(), dateFormat) : '')
   }
 
+  // Derived from what is on screen rather than reported from the keystroke handler, so every
+  // path back to a usable value counts: a corrected keystroke, a new `value` from the parent
+  // (which rewrites the text above), or a switch to the native picker, which only ever holds a
+  // real date or nothing.
+  const usable =
+    isTouch || text.trim() === '' || parseDate(text, getLocale(), dateFormat) !== null
+  const reportValidity = useEffectEvent((valid: boolean) => onValidityChange?.(valid))
+  useEffect(() => {
+    reportValidity(usable)
+  }, [usable])
+
   if (isTouch) {
     return (
       <Input
@@ -73,6 +101,7 @@ export function DateInput({ value, onChange, id, required, disabled, className }
         required={required}
         disabled={disabled}
         className={className}
+        aria-describedby={describedBy}
       />
     )
   }
@@ -116,6 +145,7 @@ export function DateInput({ value, onChange, id, required, disabled, className }
       required={required}
       disabled={disabled}
       aria-invalid={invalid || undefined}
+      aria-describedby={describedBy}
       className={className}
     />
   )

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import {
@@ -34,6 +34,11 @@ import {
 interface SyncAllModalProps {
   open: boolean
   onOpenChange: (open: boolean) => void
+  /**
+   * Whether a sync started here still runs (a row, a Revolut discover → confirm, a server-side
+   * job, a bank reconnect): the caller keeps the modal mounted while closed until it ends.
+   */
+  onActiveSyncChange?: (active: boolean) => void
 }
 
 function InfoTip({ text }: { text: string }) {
@@ -56,7 +61,7 @@ function GroupTitle({ children, count }: { children: string; count: number }) {
   )
 }
 
-export function SyncAllModal({ open, onOpenChange }: SyncAllModalProps) {
+export function SyncAllModal({ open, onOpenChange, onActiveSyncChange }: SyncAllModalProps) {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const [now] = useState(() => Date.now())
@@ -81,6 +86,11 @@ export function SyncAllModal({ open, onOpenChange }: SyncAllModalProps) {
   const trInitiatePending = initiateTrMutation.isPending || reconnectTrMutation.isPending
   const onTrSessionDead = useCallback(() => setTrAuthStep('phone'), [])
   const sync = useConnectionSync({ connections, trActive, revolutRemembered, onTrSessionDead })
+
+  useEffect(() => {
+    onActiveSyncChange?.(sync.active)
+  }, [sync.active, onActiveSyncChange])
+  useEffect(() => () => onActiveSyncChange?.(false), [onActiveSyncChange])
 
   const toReconnect = connections.filter(c => needsReconnect(c, trActive, revolutRemembered))
   const connected = connections.filter(c => !needsReconnect(c, trActive, revolutRemembered))

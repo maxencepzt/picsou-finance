@@ -4,7 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from '@/components/ui/chart'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
-import { localeFromLanguage } from '@/lib/utils'
+import { localeFromLanguage, toDate } from '@/lib/utils'
 import { useMoney } from '@/hooks/use-money'
 import { MONEY_AXIS_WIDTH } from '@/lib/money'
 import { usePropertyValuations } from '@/features/accounts/hooks'
@@ -69,7 +69,7 @@ export function PropertyValuationChart({ accountId, costBasis, className, fallba
               interval="preserveStartEnd"
               minTickGap={16}
               tickFormatter={(value) =>
-                new Date(value).toLocaleDateString(locale, { month: 'short', year: '2-digit' })}
+                toDate(value).toLocaleDateString(locale, { month: 'short', year: '2-digit' })}
             />
             <YAxis
               {...AXIS_PROPS}

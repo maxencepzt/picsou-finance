@@ -55,10 +55,9 @@ count and a share bar; `total` minus the listed amounts is the "other merchants"
 
 ### Key files
 
-- `controller/SpendingController.java` — `GET /api/spending/by-merchant`
-- `service/budget/CashflowFlowService.java` — `spendingByMerchant`, shared `range` / `expenses`
-- `service/budget/MerchantNormalizer.java`, `service/budget/MerchantKnowledgeBase.java`
-- `dto/MerchantSpendingResponse.java`
+- Backend: `GET /api/spending/by-merchant` was written for the Java backend (cash-flow range and
+  expenses shared with the by-category view, merchant names normalized and matched against the
+  merchant knowledge base); its port to the Rust backend (`backend-rs/`) is pending.
 - `frontend/src/pages/budget/TopMerchantsCard.tsx` — the overview card
 
 ## Technical choices

@@ -4,7 +4,7 @@ import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { SortableTableHead } from '@/components/shared/SortableTableHead'
 import { useTableSort, type SortColumns } from '@/hooks/use-table-sort'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { cn, localeFromLanguage } from '@/lib/utils'
+import { cn, localeFromLanguage, toDate } from '@/lib/utils'
 import { TrendingDown, TrendingUp } from 'lucide-react'
 import {
   Table,
@@ -65,7 +65,7 @@ export function RealizedPnlSection({ accountId, enabled = true }: RealizedPnlSec
   const positive = realizedTotal >= 0
 
   const formatDate = (iso: string) => {
-    const d = new Date(iso)
+    const d = toDate(iso)
     return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString(locale)
   }
 

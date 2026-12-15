@@ -1,13 +1,13 @@
 # Feature: Wise jars
 
-> Last updated: 2026-11-03
+> Last updated: 2026-11-26
 
 ## Context
 
-Enable Banking links Wise through PSD2 and returns only the current balances. Money in Wise jars
-(Wise's `SAVINGS` balances) was missing from Picsou. This connector reads the jars with the
-member's Wise personal API token and keeps them as savings accounts. Enable Banking is unchanged
-and still brings the Wise current balances with their transactions.
+Enable Banking links Wise through PSD2 and brings the Wise current balances with their
+transactions; it only returns Wise jars (`SAVINGS` balances) when the member selects them in the
+Enable Banking Control Panel. When jars are not shared through Enable Banking, this connector reads
+them with the member's Wise personal API token and keeps them as savings accounts.
 
 ## How it works
 
@@ -45,12 +45,16 @@ translates these three codes and shows any other server message as sent. Redirec
 refused. Response bodies are capped while they are read (256 KB for profiles, 1 MB for
 balances) through `BoundedUtf8Body`, shared with SimpleFIN.
 
-The two Wise connections are told apart in the UI. The Wise Jars tab opens by saying it is only
-for jars and that the current account stays on the Banks tab. On the Banks tab, an Enable Banking
-connection whose institution name contains the word `Wise` gets a line beneath it: the jars do not
-come through this connection, with a button that opens the Wise Jars tab. Once a token is stored,
-the line says the jars sync through Wise Jars, or, after a failed sync (`ERROR` or
-`REAUTH_REQUIRED`), that the last jar sync failed, with the same button.
+The two Wise connections are told apart in the UI, and every Wise Jars surface warns against
+connecting both sources for the same jars. The Wise Jars tab and the add-account card state that
+the connector is only for jars not already synced through the Enable Banking Control Panel (so they
+are not counted twice), and that the Wise current account stays on the Banks tab. On the Banks tab,
+an Enable Banking connection whose institution name contains the word `Wise` gets a line beneath it
+explaining that jars only come through Enable Banking when selected in the Enable Banking Control
+Panel and pointing to the Wise Jars connector only if they are missing there, with a button that
+opens the Wise Jars tab. Once a token is stored, the line confirms the jars sync through Wise Jars
+and reminds the member to leave them unselected in the Enable Banking Control Panel (or, after a
+failed sync (`ERROR` or `REAUTH_REQUIRED`), says the last jar sync failed, with the same button).
 
 Daily refresh is the `wise` source in `MemberSyncService`, right after SimpleFIN. Manual sync and
 connect share a limit of 6 requests per minute per IP. Disconnect deletes the token and keeps
@@ -60,18 +64,18 @@ by `V131__wise_connection.sql`.
 ### Key files
 
 **Backend**
-- `backend/src/main/java/com/picsou/port/WisePort.java` — the jar record and token limit
-- `backend/src/main/java/com/picsou/adapter/WiseClient.java` — fixed host, token check, status handling
-- `backend/src/main/java/com/picsou/adapter/WiseJson.java` — profile and balance parsing, jars only
-- `backend/src/main/java/com/picsou/adapter/WiseTransport.java` — HTTP seam, faked in tests
-- `backend/src/main/java/com/picsou/adapter/BoundedUtf8Body.java` — capped body reader, shared with SimpleFIN
-- `backend/src/main/java/com/picsou/service/WiseSyncService.java` — connect, sync, jar upsert, status
-- `backend/src/main/java/com/picsou/service/WiseStatusWriter.java` — `ERROR` status in its own transaction
-- `backend/src/main/java/com/picsou/controller/WiseController.java` — `/api/wise`
-- `backend/src/main/java/com/picsou/model/WiseConnection.java`, `repository/WiseConnectionRepository.java`
-- `backend/src/main/resources/db/migration/V131__wise_connection.sql`
+- `WisePort.java` — the jar record and token limit
+- `backend-rs/src/sync/wise/` — fixed host, token check, status handling
+- `backend-rs/src/sync/wise/json.rs` — profile and balance parsing, jars only
+- `WiseTransport.java` — HTTP seam, faked in tests
+- `BoundedUtf8Body.java` — capped body reader, shared with SimpleFIN
+- `backend-rs/src/sync/wise/` — connect, sync, jar upsert, status
+- `backend-rs/src/sync/wise/store.rs` — `ERROR` status in its own transaction
+- `backend-rs/src/sync/wise/mod.rs` — `/api/wise`
+- `backend-rs/src/sync/wise/store.rs`, `backend-rs/src/sync/wise/store.rs`
+- `backend-rs/migrations/V131__wise_connection.sql`
 - Wiring: `RateLimitConfig` (`wiseRequestBuckets`), `MemberSyncService`, `SyncStatusService`,
-  `mcp/tools/SyncTools.java`, `service/sync/SourceSyncResult.java`, `AccountConnectionService`
+  `backend-rs/src/mcp/tools/sync.rs`, `backend-rs/src/ledger/sidecar.rs`, `AccountConnectionService`
 
 **Frontend**
 - `frontend/src/components/sync/WisePanel.tsx` — token form, sync, disconnect
@@ -102,6 +106,14 @@ by `V131__wise_connection.sql`.
 
 - Wise documents personal tokens for business accounts. A personal account's read-only token
   worked against the live API on 2026-11-03.
+- Enable Banking can bring the jars too. Observed on 2026-11-25: once a jar is selected for the
+  application in the Enable Banking Control Panel, the session lists it as an account with
+  `cash_account_type` `SVGS`, no IBAN, the jar name in `details` and its `totalWorth` as the only
+  (`ITAV`) balance, with no sign of whether it is invested. It is imported as `SAVINGS` (see
+  [bank sync](bank-sync.md#account-type-detection)). Linking the same jar through both connections
+  still counts it twice, since Enable Banking exposes no field that matches the Wise API balance
+  id; the UI copy on the Banks tab, Wise Jars tab, and add-account modal warns members to use one
+  source or the other, never both.
 - A jar closed in Wise keeps its last balance in Picsou until the member deletes it.
 - Moves between the Wise current account and a jar show on the Enable Banking account as
   ordinary transactions. Picsou does not mark them as internal transfers.
@@ -134,13 +146,14 @@ Frontend (`bunx vitest run`, `bun run test:e2e`):
 - `SyncAllModal.test.tsx`, `AddAccountModal.test.tsx` — the Wise Jars row (a refused token opens
   the tab instead of syncing) and the add-account entry
 - `BankSyncTab.test.tsx` — the hint under a Wise connection, its button, the connected and failed
-  wordings, and no Wise status request when no Wise connection exists
+  wordings, no Wise status request when no Wise connection exists, and the four-locale guard
+  ensuring the Wise Jars hints and connector copy warn against double counting with Enable Banking
 - `e2e/wise.spec.ts` — demo-mode connect and disconnect, and the add-account entry; `e2e/sync.spec.ts`
   lists the Wise Jars tab
 
 ## Links
 
 - ADR: [Wise jars beside Enable Banking](../decisions/2026-11-03-wise-jars-beside-enable-banking.md)
-- API: [`/api/wise`](../../backend/docs/API.md#16d-wise-jars--apiwise)
+- API: [`/api/wise`](../../backend-rs/docs/API.md#16d-wise-jars--apiwise)
 - Related: [SimpleFIN sync](./simplefin-sync.md), [Bank sync](./bank-sync.md),
   [Account deletion removes its connection](../decisions/2026-08-11-account-deletion-removes-its-connection.md)

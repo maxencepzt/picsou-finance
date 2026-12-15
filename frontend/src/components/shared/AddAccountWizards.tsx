@@ -9,6 +9,7 @@ import { CryptoWalletForm } from '@/components/sync/CryptoWalletForm'
 import { CryptoExchangeForm } from '@/components/sync/CryptoExchangeForm'
 import { InstitutionSearch } from '@/components/sync/InstitutionSearch'
 import { getErrorDetail, formatApiError } from '@/lib/errors'
+import { isHttpUrl } from '@/lib/utils'
 import {
   useInitiateBankSync,
   useRevolutStatus,
@@ -79,10 +80,15 @@ export function BankWizard({ onBack }: { onDone: () => void; onBack: () => void 
       { institutionId, institutionName },
       {
         onSuccess: (data) => {
+          // Never navigate to a non-http(s) link the backend relayed (javascript:, data:).
+          if (!isHttpUrl(data.authLink)) {
+            setError(t('sync.banks.initiateError'))
+            return
+          }
           window.location.href = data.authLink
         },
         onError: (err: unknown) => {
-          setError(getErrorDetail(err) || (err as { message?: string })?.message || t('sync.banks.initiateError'))
+          setError(formatApiError(err, t, 'sync.banks.initiateError'))
         },
       },
     )
@@ -270,7 +276,7 @@ export function FinaryWizard({ onDone, onBack }: { onDone: () => void; onBack: (
   const isConnected = connectionStatus?.connected ?? false
 
   const wizard = useFinaryImport({
-    errorMessage: (err) => (err instanceof Error ? err.message : t('common.retry')),
+    errorMessage: (err) => formatApiError(err, t, 'common.retry'),
   })
   const { step, previewData, mappings, importResult, loading, error, totpRequired, totpCode } = wizard
 

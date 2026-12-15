@@ -1,6 +1,6 @@
 """Session replay transport for the BPCE web front ends (Caisse d'Epargne, Banque Populaire).
 
-The banks have no public API. The data calls need a short-lived Bearer token
+These direct connectors use a short-lived Bearer token
 that the browser obtains with an OAuth2 PKCE + SAML chain; the SSO cookies
 captured at login are enough to replay that chain without a browser. Observed
 on the real banks (Caisse d'Epargne 2026-10-06/07, Banque Populaire 2026-11-05):
@@ -20,8 +20,8 @@ The AUTHENTICATION_SUCCESS status of step 2 is the session-validity signal.
 The hosts, and the optional second OAuth apps, come from the `Site` passed at
 call time; every URL must pass that site's `is_allowed_url`.
 
-Never logged or returned: cookies, SAML payloads, authorization codes, tokens
-and the authorize parameters (they carry a login hint).
+Only a verified cookie change can go back to the backend for encryption.
+Never log it or expose access tokens, SAML payloads or authorization codes.
 
 Deliberately absent: login initiation, password, virtual keypad, Securpass,
 logout and accounts reading.
@@ -347,6 +347,15 @@ MAX_AUTHORIZE_HOPS = 6
 SESSION_GONE_ERRORS = frozenset({"login_required", "interaction_required", "consent_required", "account_selection_required"})
 
 
+def _where(url: str) -> str:
+    """Host and path for the log: never a query, a fragment or `;` parameters."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return f"{parts.hostname or '?'}{parts.path.split(';', 1)[0][:80]}"
+    except ValueError:
+        return "(unparsable)"
+
+
 def _same_endpoint(url: str, other: str) -> bool:
     a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(other)
     return (a.scheme, (a.hostname or "").lower(), a.path) == (b.scheme, (b.hostname or "").lower(), b.path)
@@ -371,10 +380,13 @@ class _HtmlFormParser(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self.form: dict[str, Any] | None = None
+        self.asks_for_a_password = False
         self._open = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         values = {name: value or "" for name, value in attrs}
+        if tag == "input" and values.get("type", "").lower() == "password":
+            self.asks_for_a_password = True
         if tag == "form" and self.form is None:
             self.form = {"method": values.get("method") or "GET", "action": values.get("action"), "parameters": {}}
             self._open = True
@@ -393,6 +405,10 @@ def _html_form(body: bytes, base_url: str) -> dict[str, Any] | None:
         parser.feed(body.decode("utf-8", errors="replace"))
     except Exception:  # an unparsable page is no form
         return None
+    if parser.asks_for_a_password:
+        # A sign-in page: the SSO session is gone. It is never submitted, even empty,
+        # since a refused attempt would count against the user at the bank.
+        raise SessionExpired("Session no longer accepted")
     form = parser.form
     if not form or not _non_empty_str(form.get("action")):
         return None
@@ -427,18 +443,25 @@ async def _walk_to_saml_or_code(
             action = current.get("action")
             if _non_empty_str(code) and (not _non_empty_str(action) or _same_endpoint(action, redirect_uri)):
                 return code
-        form = _string_form(current)
-        if form is None:
-            raise UpstreamError("Authorize step returned no SAML request" if first
-                                else "Identity step returned neither a SAML request nor a code")
+        navigate = current.get("authenticate_url") if isinstance(current, dict) else None
+        if _non_empty_str(navigate) and not first:
+            # Observed live 2026-11-24 after the identity server form: {"authenticate_url": ...}.
+            method, action, form_fields = "GET", urllib.parse.urljoin(url, navigate), None
+        else:
+            form = _string_form(current)
+            if form is None:
+                raise UpstreamError("Authorize step returned no SAML request" if first
+                                    else "Identity step returned neither a SAML request nor a code")
+            method, action, form_fields = form
         first = False
-        method, action, form_fields = form
         url = _require_allowed(site, action)
-        if method == "GET":
+        if method == "POST" and urllib.parse.urlsplit(url).path.startswith("/se-connecter"):
+            raise SessionExpired("Session no longer accepted")  # a sign-in form: never submitted
+        if method == "GET" and form_fields is not None:
             parts = urllib.parse.urlsplit(url)
             url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(form_fields), fragment=""))
             form_fields = None
-        elif method != "POST":
+        elif method not in ("GET", "POST"):
             raise UpstreamError("Identity step form has an unknown method")
         while True:  # this request, then the redirects it answers with
             if requests_left == 0:
@@ -447,6 +470,7 @@ async def _walk_to_saml_or_code(
             trace.shape = None
             status, body, location = await _request(site, client, method, url, form=form_fields)
             trace.status = status
+            log.info("Identity hop: %s %s -> %s", method, _where(url), status)
             if not 300 <= status < 400:
                 break
             if not location:
@@ -491,6 +515,27 @@ def _s256_challenge(verifier: str) -> str:
 class TokenResult:
     access_token: str = field(repr=False)
     expires_in: float
+    renewed_state: str | None = field(default=None, repr=False)
+
+
+def _renewed_state(site: Site, state: SessionState, client: httpx.AsyncClient) -> str | None:
+    """Keep only value changes within the original bank cookie scope."""
+    current = {(c.name, c.domain, c.path): c for c in client.cookies.jar}
+    cookies = []
+    for old in state.cookies:
+        host = old["domain"].lstrip(".")
+        if host != site.domain and not host.endswith("." + site.domain):
+            return None
+        fresh = current.get((old["name"], old["domain"], old["path"]))
+        # A missing or deleted cookie could be a logout. Never graft a new
+        # cookie, path or host onto the jar captured at interactive login.
+        if fresh is None or fresh.is_expired() or not (fresh.value or "").strip():
+            return None
+        cookies.append({**old, "value": fresh.value})
+    if cookies == state.cookies:
+        return None
+    raw = json.dumps({"cookies": cookies, "authorizeParams": state.authorize_params})
+    return raw if len(raw) <= 200_000 else None
 
 
 # The token used for accounts and transactions: the query captured at login, as is.
@@ -612,7 +657,8 @@ async def replay_chain(
             or not 0 < expires_in <= MAX_TOKEN_LIFETIME_SECONDS
         ):
             raise UpstreamError("Token step returned an unusable token")
-        return TokenResult(access_token=access_token, expires_in=expires_in)
+        # Cookies issued during a challenge or an incomplete exchange are untrusted.
+        return TokenResult(access_token, expires_in, _renewed_state(site, state, client))
     except ReplayError as exc:
         # The messages are fixed strings: the failed step, never upstream data.
         log.warning(
@@ -670,6 +716,7 @@ class TokenCache:
         authorize_url: str | None = None,
         token_url: str | None = None,
         chain: ChainProfile = MAIN_CHAIN,
+        minimum_ttl: float = 0,
     ) -> TokenResult:
         state = parse_session_state(raw_state)
         key = self._key(state, chain)
@@ -682,7 +729,8 @@ class TokenCache:
             cached = self._entries.get(key)
             if cached is not None:
                 token, expiry = cached
-                if now < expiry - TOKEN_SAFETY_MARGIN_SECONDS:
+                # Refresh on demand before a long import can outlive its bearer.
+                if now < expiry - max(TOKEN_SAFETY_MARGIN_SECONDS, minimum_ttl):
                     return TokenResult(access_token=token, expires_in=expiry - now)
                 del self._entries[key]
 
@@ -697,5 +745,8 @@ class TokenCache:
             now = self._clock()
             if result.expires_in > TOKEN_SAFETY_MARGIN_SECONDS:
                 self._evict(now)
+                # Cache under the new jar only. The cache keeps neither jar in memory.
+                if result.renewed_state is not None:
+                    key = self._key(parse_session_state(result.renewed_state), chain)
                 self._entries[key] = (result.access_token, now + result.expires_in)
             return result

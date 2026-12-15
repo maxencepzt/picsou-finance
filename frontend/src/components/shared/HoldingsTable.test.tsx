@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { StubImage } from '@/test/stubImage'
@@ -187,5 +187,16 @@ describe('HoldingsTable logos', () => {
     })
     expect(rowFor('AAPL').queryByRole('img')).not.toBeInTheDocument()
     expect(screen.getByText('accounts.holdings')).toBeInTheDocument()
+  })
+
+  it('offers edit and delete on each line', () => {
+    const onEdit = vi.fn()
+    const onDelete = vi.fn()
+    render(<HoldingsTable holdings={[AAPL]} onEdit={onEdit} onDelete={onDelete} />)
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.edit' }))
+    expect(onEdit).toHaveBeenCalledWith(AAPL)
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }))
+    expect(onDelete).toHaveBeenCalledWith(AAPL)
   })
 })

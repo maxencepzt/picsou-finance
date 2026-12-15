@@ -1,0 +1,278 @@
+//! The manual-ledger part of FinaryPersistenceHelper: the balance of a hand-kept account,
+//! anchored on its latest hand-entered statement, and the balance history rebuilt from its
+//! transactions around those statements.
+
+use std::collections::{BTreeMap, HashSet};
+
+use crate::db::DbHandle;
+use chrono::{DateTime, NaiveDate, Utc};
+use http::StatusCode;
+use rust_decimal::Decimal;
+
+use super::decimal::{HALF_UP, divide};
+use super::model::{Account, BalanceSnapshot, SnapshotSource};
+use super::prices::PriceRead;
+use super::snapshots;
+use super::sync_values::{java_is_blank, java_trim};
+use super::transactions;
+use crate::error::{AppError, AppResult};
+
+/// SyncException without a code: 422 with the message as detail.
+fn sync_error(message: String) -> AppError {
+    AppError::status(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+fn is_eur(currency: &str) -> bool {
+    java_is_blank(currency) || java_trim(currency).eq_ignore_ascii_case("EUR")
+}
+
+fn canonical_currency(currency: &str) -> String {
+    if is_eur(currency) {
+        "EUR".to_owned()
+    } else {
+        java_trim(currency).to_uppercase()
+    }
+}
+
+/// toEurOrFail: a native amount in EUR; a missing rate aborts rather than writing an
+/// unconverted amount as EUR.
+pub async fn to_eur_or_fail(
+    prices: &dyn PriceRead,
+    amount: Decimal,
+    currency: &str,
+) -> AppResult<Decimal> {
+    if is_eur(currency) {
+        return Ok(amount);
+    }
+    let code = java_trim(currency).to_uppercase();
+    match prices.fx_rate_eur(&code).await {
+        Some(rate) if rate > Decimal::ZERO => amount.checked_mul(rate).ok_or_else(|| {
+            sync_error(format!(
+                "{amount} {currency} is too large to convert to EUR"
+            ))
+        }),
+        _ => Err(sync_error(format!(
+            "No EUR rate for {currency} -- cannot rebuild the balance history, try again once the rate is available"
+        ))),
+    }
+}
+
+async fn eur_to_currency_or_fail(
+    prices: &dyn PriceRead,
+    eur_amount: Decimal,
+    currency: &str,
+    reason: &str,
+) -> AppResult<Decimal> {
+    if is_eur(currency) {
+        return Ok(eur_amount);
+    }
+    let code = java_trim(currency).to_uppercase();
+    match prices.fx_rate_eur(&code).await {
+        Some(rate) if rate > Decimal::ZERO => Ok(divide(eur_amount, rate, 8, HALF_UP)),
+        _ => Err(sync_error(format!(
+            "No EUR rate for {currency} -- {reason}, try again once the rate is available"
+        ))),
+    }
+}
+
+/// toNativeOrFail: a EUR snapshot value back in the account's currency, at scale 8 half-up.
+pub async fn to_native_or_fail(
+    prices: &dyn PriceRead,
+    eur_amount: Decimal,
+    currency: &str,
+) -> AppResult<Decimal> {
+    eur_to_currency_or_fail(
+        prices,
+        eur_amount,
+        currency,
+        "cannot anchor the balance on the hand-entered statement",
+    )
+    .await
+}
+
+/// Sums currency-grouped transaction amounts into the account's native currency.
+/// Rows already in the account's currency are summed directly without touching FX rates;
+/// foreign-currency rows convert through EUR, failing with 422 if a required rate is missing.
+async fn sum_in_account_currency(
+    totals: &[(String, Decimal)],
+    account_currency: &str,
+    prices: &dyn PriceRead,
+) -> AppResult<Decimal> {
+    let target = canonical_currency(account_currency);
+    let mut native_total = Decimal::ZERO;
+    let mut foreign_eur_total = Decimal::ZERO;
+    let mut has_foreign = false;
+
+    for (raw_currency, amount) in totals {
+        let tx_currency = canonical_currency(raw_currency);
+        if tx_currency == target {
+            native_total += *amount;
+        } else {
+            has_foreign = true;
+            foreign_eur_total += to_eur_or_fail(prices, *amount, &tx_currency).await?;
+        }
+    }
+
+    if has_foreign {
+        let converted = if is_eur(&target) {
+            foreign_eur_total.round_dp_with_strategy(8, HALF_UP)
+        } else {
+            eur_to_currency_or_fail(
+                prices,
+                foreign_eur_total,
+                &target,
+                "cannot compute the account balance",
+            )
+            .await?
+        };
+        native_total += converted;
+    }
+    Ok(native_total)
+}
+
+/// computeManualLedgerBalance: the latest statement dated on or before today (its stored
+/// native figure, or its EUR value converted back for legacy rows) plus the transactions booked
+/// after it; same-day rows count when created after the statement was typed. Without any
+/// reached statement, the sum of every transaction. Transactions booked in another currency are
+/// converted into the account's currency via EUR (failing with 422 if a required rate is missing).
+pub async fn compute_manual_ledger_balance(
+    conn: &mut DbHandle<'_>,
+    account: &Account,
+    prices: &dyn PriceRead,
+    today: NaiveDate,
+) -> AppResult<Decimal> {
+    let anchor = snapshots::find_latest_on_or_before(
+        &mut *conn,
+        account.id,
+        today,
+        Some(SnapshotSource::Manual),
+    )
+    .await?;
+    let Some(statement) = anchor else {
+        let totals = transactions::sum_amount_by_currency(&mut *conn, account.id).await?;
+        return sum_in_account_currency(&totals, &account.currency, prices).await;
+    };
+    let anchor_native = match statement.native_balance {
+        Some(native) => native,
+        None => to_native_or_fail(prices, statement.balance, &account.currency).await?,
+    };
+    // A DERIVED row recycled into a statement keeps its old created_at: order on the entry.
+    let entered_at = statement
+        .statement_entered_at
+        .unwrap_or(statement.created_at);
+    let totals = transactions::sum_amount_by_currency_after_statement(
+        &mut *conn,
+        account.id,
+        statement.date,
+        entered_at,
+    )
+    .await?;
+    let after = sum_in_account_currency(&totals, &account.currency, prices).await?;
+    Ok(anchor_native + after)
+}
+
+/// What a rebuild writes: the derived rows to delete, then the rows to insert in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconstruction {
+    pub delete_ids: Vec<i64>,
+    /// (date, EUR balance), today's anchor first, then the transaction days newest first.
+    pub inserts: Vec<(NaiveDate, Decimal)>,
+}
+
+/// The rebuild of reconstructSnapshotsFromDb, given the current balance and the ledger
+/// (newest first) already in EUR. Each transaction day records its end-of-day balance; MANUAL
+/// rows are never touched, their dates are skipped, and no derived row predates the oldest
+/// statement reached by today (a future statement does not cut the past).
+pub fn plan_reconstruction(
+    current_balance_eur: Decimal,
+    ledger_newest_first: &[(NaiveDate, Decimal)],
+    stored: &[BalanceSnapshot],
+    today: NaiveDate,
+) -> Reconstruction {
+    let manual_dates: HashSet<NaiveDate> = stored
+        .iter()
+        .filter(|s| s.source == SnapshotSource::Manual)
+        .map(|s| s.date)
+        .collect();
+    let oldest_manual = manual_dates.iter().filter(|d| **d <= today).min().copied();
+
+    let mut by_day: BTreeMap<NaiveDate, Decimal> = BTreeMap::new();
+    let mut running = current_balance_eur;
+    for (date, amount_eur) in ledger_newest_first {
+        by_day.entry(*date).or_insert(running);
+        running -= *amount_eur;
+    }
+
+    let mut inserts = Vec::new();
+    if !manual_dates.contains(&today) {
+        inserts.push((today, current_balance_eur));
+    }
+    inserts.extend(by_day.into_iter().rev().filter(|(date, _)| {
+        *date != today
+            && !manual_dates.contains(date)
+            && oldest_manual.is_none_or(|oldest| *date >= oldest)
+    }));
+    Reconstruction {
+        delete_ids: stored
+            .iter()
+            .filter(|s| s.source != SnapshotSource::Manual)
+            .map(|s| s.id)
+            .collect(),
+        inserts,
+    }
+}
+
+/// reconstructSnapshotsFromDb: rebuilds the account's DERIVED balance history from its
+/// persisted transactions, anchored on account.current_balance today. Every amount is
+/// converted to EUR before the stored history is touched, so a missing rate leaves it as it
+/// was. Returns the number of rows written.
+pub async fn reconstruct_snapshots_from_db(
+    conn: &mut DbHandle<'_>,
+    account: &Account,
+    prices: &dyn PriceRead,
+    today: NaiveDate,
+    now: DateTime<Utc>,
+) -> AppResult<usize> {
+    let ledger = crate::db::query_as::<(NaiveDate, Decimal, String)>(
+        "SELECT date, amount, native_currency FROM \"transaction\" \
+         WHERE account_id = $1 ORDER BY date DESC, id DESC",
+    )
+    .bind(account.id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let current = to_eur_or_fail(prices, account.current_balance, &account.currency).await?;
+    let stored = snapshots::find_by_account(&mut *conn, account.id).await?;
+    let mut ledger_eur = Vec::with_capacity(ledger.len());
+    for (date, amount, currency) in ledger {
+        ledger_eur.push((date, to_eur_or_fail(prices, amount, &currency).await?));
+    }
+
+    let plan = plan_reconstruction(current, &ledger_eur, &stored, today);
+    if !plan.delete_ids.is_empty() {
+        crate::db::query("DELETE FROM balance_snapshot WHERE account_id = $1 AND id = ANY($2) AND source = 'DERIVED'")
+            .bind(account.id)
+            .bind(&plan.delete_ids)
+            .execute(&mut *conn)
+            .await?;
+    }
+    // Preserve the planner's order and the enclosing transaction. No FX lookup happens
+    // between removing the old derived rows and writing the replacement history.
+    for days in plan.inserts.chunks(100) {
+        let sql = format!(
+            "INSERT INTO balance_snapshot (account_id,date,balance,invested_amount,created_at,source) VALUES {}",
+            crate::db::values_list(days.len(), 6),
+        );
+        let mut query = crate::db::query(&sql);
+        for &(date, balance) in days {
+            query = query
+                .bind(account.id)
+                .bind(date)
+                .bind(balance)
+                .bind(balance)
+                .bind(now)
+                .bind(SnapshotSource::Derived);
+        }
+        query.execute(&mut *conn).await?;
+    }
+    Ok(plan.inserts.len())
+}

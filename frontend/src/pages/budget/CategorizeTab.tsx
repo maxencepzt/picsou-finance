@@ -1,7 +1,9 @@
 import { useState, useRef, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
-import { Inbox, RefreshCw, Sparkles } from 'lucide-react'
+import { Link } from 'react-router'
+import { toast } from 'sonner'
+import { Inbox, RefreshCw, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import {
@@ -35,6 +37,7 @@ import {
   useStartCategorizeAi,
   useUncategorized,
 } from '@/features/budget/hooks'
+import { formatApiError } from '@/lib/errors'
 import { cn, formatDate, formatPercent, getLocale } from '@/lib/utils'
 import type { Category, RuleMatchType, UncategorizedTransaction } from '@/types/api'
 import { BudgetToolbar } from './budget-utils'
@@ -65,7 +68,6 @@ function InboxRow({ tx, categories }: {
 }) {
   const { t } = useTranslation()
   const categorize = useCategorize()
-  const qc = useQueryClient()
   const logoUrlFor = useMerchantLogoUrl()
   const isMobile = useIsMobile()
 
@@ -98,7 +100,6 @@ function InboxRow({ tx, categories }: {
         onSuccess: () => {
           setRulePickerOpen(false)
           setRulePayload(null)
-          void qc.invalidateQueries({ queryKey: ['budget', 'rules'] })
         },
       }
     )
@@ -223,7 +224,9 @@ export function CategorizeTab() {
   const { data: categories } = useCategories()
   const { data: settings } = useBudgetSettings()
   const recategorize = useRecategorize()
-  const aiEnabled = !!settings?.aiCategorizationEnabled
+  // No switch: configuring a provider is what makes the action available, and the job only runs
+  // when the member starts it from here.
+  const aiEnabled = settings?.aiAvailable === true
   const aiStatus = useCategorizeAiStatus(aiEnabled)
   const startAi = useStartCategorizeAi()
   const qc = useQueryClient()
@@ -237,6 +240,10 @@ export function CategorizeTab() {
     if (prevRunningRef.current === true && running === false) {
       void qc.invalidateQueries({ queryKey: ['budget'] })
       void qc.invalidateQueries({ queryKey: ['dashboard'] })
+      void qc.invalidateQueries({
+        predicate: (query) =>
+          query.queryKey[0] === 'accounts' && query.queryKey[2] === 'transactions',
+      })
       if (aiStatus.data) {
         // Reacting to the running → done transition detected above, not deriving render state.
         // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -277,9 +284,25 @@ export function CategorizeTab() {
               : t('budget.categorize.categorizeAi')}
           </Button>
         )}
-        <Button size="xs" variant="outline" className="flex-1 sm:flex-none" onClick={() => recategorize.mutate()}
+        <Button size="xs" variant="outline" className="flex-1 sm:flex-none"
+          onClick={() =>
+            recategorize.mutate(undefined, {
+              // The result is otherwise invisible when no rule matches, and the click
+              // looked like it did nothing.
+              onSuccess: ({ categorized }) =>
+                categorized > 0
+                  ? toast.success(t('budget.categorize.recategorized', { count: categorized }))
+                  : toast(t('budget.categorize.recategorizedNone')),
+              onError: (err) => toast.error(formatApiError(err, t)),
+            })
+          }
           disabled={recategorize.isPending}>
           <RefreshCw className={cn('size-4', recategorize.isPending && 'animate-spin')} /> {t('budget.categorize.recategorize')}
+        </Button>
+        <Button size="xs" variant="outline" className="flex-1 sm:flex-none" asChild>
+          <Link to="/budget/settings#rules">
+            <SlidersHorizontal className="size-4" aria-hidden="true" /> {t('budget.categorize.manageRules')}
+          </Link>
         </Button>
       </BudgetToolbar>
 

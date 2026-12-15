@@ -54,10 +54,9 @@ an `ErrorState` with retry.
 ### Key files
 
 - `frontend/src/pages/dashboard/MoversCard.tsx`
-- `controller/DashboardController.java` — `GET /api/dashboard/movers`
-- `service/DashboardMoversService.java` — perimeter, merge, comparison
-- `dto/MoversResponse.java`
-- `repository/PriceSnapshotRepository.java` — `findRecentByTickers`
+- Backend: `GET /api/dashboard/movers` (perimeter, merge, comparison of the two latest price
+  snapshots per ticker) was written for the Java backend; its port to the Rust backend
+  (`backend-rs/`) is pending.
 
 ## Technical choices
 

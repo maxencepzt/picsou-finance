@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from "react"
 import type { ReactNode } from "react"
 import type { UseMutationResult, UseQueryResult } from "@tanstack/react-query"
+import { Dialog as DialogPrimitive } from "radix-ui"
 import {
   CheckCircle2,
   Lock,
+  MonitorSmartphone,
   RefreshCw,
   ShieldCheck,
   Smartphone,
@@ -14,6 +16,8 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/shared/NativeSelect"
+import { RemoteBrowserView } from "@/components/sync/RemoteBrowserView"
+import { HEADER_PX } from "@/components/sync/remote-browser-viewport"
 import {
   PanelDisconnect,
   PanelError,
@@ -26,7 +30,7 @@ import {
 } from "@/components/sync/ProviderPanel"
 import { PANEL_ACTION, PANEL_CODE_INPUT, PANEL_INPUT, PANEL_SELECT } from "@/components/sync/panel-styles"
 import { useProviderSession } from "@/features/sync/hooks"
-import { sidecarProviders } from "@/features/sync/providers"
+import { panelFields, sidecarProviders } from "@/features/sync/providers"
 import type { Credentials, PanelProviderId, SecondFactor } from "@/features/sync/providers"
 import { extractErrorMessage, getErrorCode, getErrorStatus } from "@/lib/errors"
 import { formatTimeAgo } from "@/lib/utils"
@@ -37,14 +41,26 @@ import type { SidecarAuthInitResponse, SidecarSessionStatus } from "@/types/api"
  * app and the completion request simply stays open until the user approves it.
  * Only reachable when the panel declares {@link SidecarSessionPanelProps.appPush}.
  */
-type AuthState = "IDLE" | "AWAITING_OTP" | "AWAITING_APP" | "ERROR"
+type AuthState =
+  | "IDLE"
+  | "AWAITING_OTP"
+  | "AWAITING_APP"
+  | "WEBVIEW_STARTING"
+  | "WEBVIEW_WAITING"
+  | "WEBVIEW_FETCHING"
+  | "ERROR"
+
+/** A login run in a browser the backend drives (AMEX): start it, poll it, cancel it. */
+export interface SidecarWebviewActions {
+  /** `remoteView: true` means the login runs in a remote browser the panel shows itself. */
+  start: () => Promise<{ processId: string; status: string; remoteView?: boolean }>
+  getStatus: (processId: string) => Promise<{ status: string; errorCode?: string }>
+  cancel: (processId: string) => Promise<{ cancelled: boolean }>
+}
 
 /**
  * A single extra choice appended to the login form and merged into the
- * credentials the panel submits, keyed by `id`. AMEX is the only connector
- * that needs one today (SMS vs e-mail one-time code) -- kept generic rather
- * than AMEX-specific so a future connector with the same shape of need
- * doesn't require another one-off panel.
+ * credentials the panel submits, keyed by `id` (for example CIC or Crédit Mutuel).
  */
 export interface SidecarExtraField {
   id: string
@@ -54,12 +70,33 @@ export interface SidecarExtraField {
 }
 
 /**
+ * A single optional or required text/numeric input appended to the login form
+ * and merged into the initiate payload under `id` when non-empty (e.g.
+ * Natixis Interépargne's optional company number for multi-company e-mails).
+ */
+export interface SidecarExtraInput {
+  id: string
+  label: string
+  hint?: string
+  maxLength?: number
+  digitsOnly?: boolean
+  required?: boolean
+}
+
+/**
  * Backend error code -> `<prefix>.errors.<suffix>` translation suffix. The union
  * of every sidecar provider's error enum: a panel only ever sees the codes its
  * own backend enum can produce, so a suffix it has no translation for is
  * unreachable.
  */
 const ERROR_MESSAGE_SUFFIXES: Record<string, string> = {
+  KEYPAD_CHANGED: "keypadChanged",
+  KEYPAD_EXPIRED: "keypadExpired",
+  INVALID_POSITIONS: "invalidPositions",
+  INVALID_SESSION_STATE: "invalidSessionState",
+  INVESTOR_PROFILE_REQUIRED: "investorProfileRequired",
+  FRAUD_ACK_REQUIRED: "fraudAckRequired",
+  IDENTITY_SELECTION_UNSUPPORTED: "identitySelectionUnsupported",
   INVALID_CREDENTIALS: "invalidCredentials",
   CAPTCHA_BLOCKED: "captchaBlocked",
   INVALID_OTP: "invalidCode",
@@ -98,6 +135,14 @@ const ERROR_MESSAGE_SUFFIXES: Record<string, string> = {
  */
 const LOST_CONFIRMATION_WAIT_MS = 150_000
 const LOST_CONFIRMATION_POLL_MS = 3_000
+const WEBVIEW_POLL_MS = 1_500
+/** Consecutive status polls that may fail on a network error or a 502/503/504 before the login is given up. */
+const WEBVIEW_MAX_TRANSIENT_FAILURES = 5
+
+/** No response at all (network), or a gateway answer: the attempt itself may be fine. */
+function isTransientStatusError(httpStatus: number | undefined): boolean {
+  return httpStatus === undefined || httpStatus === 502 || httpStatus === 503 || httpStatus === 504
+}
 
 /**
  * The completion request got no answer from the backend: iOS drops it while
@@ -125,8 +170,10 @@ export interface SidecarSessionPanelProps {
    * the panel stays on the code form for another try instead of starting over.
    */
   otpRetryable?: boolean
-  /** An extra login-form choice merged into the initiate payload (e.g. AMEX's SMS/e-mail pick). */
+  /** An extra login-form choice merged into the initiate payload (e.g. CIC or Crédit Mutuel). */
   extraField?: SidecarExtraField
+  /** An extra login-form input merged into the initiate payload when non-empty (e.g. Natixis company number). */
+  extraInput?: SidecarExtraInput
   /**
    * Offers the opt-in "remember my credentials" checkbox (CORUM), sent as `remember` with the
    * login, and says in the status card when the status reports `credentialsRemembered`.
@@ -151,6 +198,13 @@ export interface SidecarSessionPanelProps {
    * never reads as a plain success.
    */
   successSummary?: ReactNode
+  /** A login the backend runs in a browser of its own; used once the status reports `webviewLoginSupported`. */
+  webview?: SidecarWebviewActions
+  /**
+   * WebSocket path (process id appended) of the remote browser. When the start
+   * result says `remoteView`, the waiting step shows it instead of a spinner.
+   */
+  remoteViewPath?: string
 }
 
 /**
@@ -167,26 +221,37 @@ export function SidecarSessionPanel({
   appPush = false,
   otpRetryable = false,
   extraField,
+  extraInput,
   rememberCredentials = false,
   autoReconnect = false,
   onAutoReconnectStarted,
   onConnected,
   recoveryAction,
   successSummary,
+  webview,
+  remoteViewPath,
 }: SidecarSessionPanelProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
   const [authState, setAuthState] = useState<AuthState>("IDLE")
   const [login, setLogin] = useState("")
   const [password, setPassword] = useState("")
   const [code, setCode] = useState("")
   const [extraValue, setExtraValue] = useState(extraField?.defaultValue ?? "")
+  const [extraInputValue, setExtraInputValue] = useState("")
   const [remember, setRemember] = useState(false)
   const [processId, setProcessId] = useState<string | null>(null)
+  const [webviewProcessId, setWebviewProcessId] = useState<string | null>(null)
+  const [webviewRemoteView, setWebviewRemoteView] = useState(false)
+  const webviewSubmitting = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [lostConfirmationAt, setLostConfirmationAt] = useState<number | null>(null)
   const notifyConnectedOnSuccess = useRef(false)
   const autoReconnectHandled = useRef(false)
 
+  // Match the backend request validators: browser validity and the submit button must agree.
+  const fields = panelFields[provider]
+  const loginDigits = "loginDigits" in fields ? fields.loginDigits : undefined
+  const [minCode, maxCode] = "otp" in fields ? fields.otp : [4, 10]
   const session = useProviderSession(provider)
   const status = session.status as UseQueryResult<SidecarSessionStatus>
   const initiate = session.initiate as UseMutationResult<SidecarAuthInitResponse, Error, Credentials>
@@ -199,7 +264,10 @@ export function SidecarSessionPanel({
 
   const messageForCode = (value: string | null | undefined) => {
     const suffix = value ? ERROR_MESSAGE_SUFFIXES[value] : undefined
-    return suffix ? t(key(`errors.${suffix}`)) : null
+    if (!suffix) return null
+    // The table spans every provider: a code this provider has no copy for reads as a server error.
+    if (i18n && !i18n.exists(key(`errors.${suffix}`))) return t(key("errors.serverError"))
+    return t(key(`errors.${suffix}`))
   }
 
   const formatError = (value: unknown) => {
@@ -213,6 +281,8 @@ export function SidecarSessionPanel({
   const resetAuth = () => {
     setAuthState("IDLE")
     setProcessId(null)
+    setWebviewProcessId(null)
+    setWebviewRemoteView(false)
     setCode("")
     setLostConfirmationAt(null)
   }
@@ -227,6 +297,7 @@ export function SidecarSessionPanel({
           resetAuth()
           setLogin("")
           setPassword("")
+          setExtraInputValue("")
           if (result.syncStatus === "SUCCESS") {
             notifyConnectedOnSuccess.current = false
             onConnected?.()
@@ -275,6 +346,7 @@ export function SidecarSessionPanel({
     }
     notifyConnectedOnSuccess.current = true
     setLogin("")
+    setExtraInputValue("")
     setAuthState("IDLE")
     void status.refetch()
   }
@@ -290,6 +362,8 @@ export function SidecarSessionPanel({
   }
 
   const connected = status.data?.isActive === true
+  const webviewSupported = webview !== undefined && status.data?.webviewLoginSupported === true
+  const sessionExpired = status.data?.lastSyncError === "SESSION_EXPIRED"
   const canReconnect = "reconnect" in sidecarProviders[provider] && status.data?.canReconnect === true
   const syncStatus = status.data?.syncStatus ?? "IDLE"
   const isSyncing = syncStatus === "QUEUED" || syncStatus === "RUNNING"
@@ -302,7 +376,116 @@ export function SidecarSessionPanel({
   const statusError = status.isError ? formatError(status.error) : null
   const visibleError = error ?? backgroundError ?? statusError
 
+  const webviewInProgress = authState === "WEBVIEW_WAITING" || authState === "WEBVIEW_FETCHING"
+  const webviewPending = authState === "WEBVIEW_STARTING"
+  // Still mounted while FETCHING: a 401 from AMEX's member API sends the attempt back to
+  // WAITING_LOGIN, and unmounting the view would drop and reopen the VNC connection for nothing.
+  const showRemoteView = webviewInProgress && webviewRemoteView && remoteViewPath !== undefined
+
   const { refetch: refetchStatus } = status
+
+  // formatError/messageForCode are fresh closures every render; the poll reads the latest through a ref.
+  const formatErrorRef = useRef(formatError)
+  const messageForCodeRef = useRef(messageForCode)
+  useEffect(() => {
+    formatErrorRef.current = formatError
+    messageForCodeRef.current = messageForCode
+  })
+
+  useEffect(() => {
+    if (!webview || !webviewProcessId) return
+    if (authState !== "WEBVIEW_WAITING" && authState !== "WEBVIEW_FETCHING") return
+    let cancelled = false
+    let inFlight = false
+    let transientFailures = 0
+    const stop = () => {
+      cancelled = true
+      clearInterval(timer)
+      setWebviewProcessId(null)
+    }
+    const timer = setInterval(() => {
+      if (inFlight) return
+      inFlight = true
+      void webview
+        .getStatus(webviewProcessId)
+        .then((res) => {
+          if (cancelled) return
+          transientFailures = 0
+          if (res.status === "WAITING_LOGIN") {
+            setAuthState("WEBVIEW_WAITING")
+          } else if (res.status === "FETCHING") {
+            setAuthState("WEBVIEW_FETCHING")
+          } else if (res.status === "SYNCING" || res.status === "DONE") {
+            stop()
+            setError(null)
+            setAuthState("IDLE")
+            notifyConnectedOnSuccess.current = true
+            void refetchStatus()
+          } else if (res.status === "CANCELLED") {
+            stop()
+            setError(null)
+            setAuthState("IDLE")
+          } else if (res.status === "FAILED") {
+            stop()
+            setError(messageForCodeRef.current(res.errorCode) ?? t(key("errors.serverError")))
+            setAuthState("ERROR")
+          }
+        })
+        .catch((value) => {
+          if (cancelled) return
+          // A gateway hiccup or a dropped request: the attempt is still alive on the sidecar.
+          // Keep the process id (and the remote view) and poll again; a terminal error follows below.
+          if (isTransientStatusError(getErrorStatus(value)) && (transientFailures += 1) <= WEBVIEW_MAX_TRANSIENT_FAILURES) return
+          stop()
+          setError(formatErrorRef.current(value))
+          setAuthState("ERROR")
+        })
+        .finally(() => {
+          inFlight = false
+        })
+    }, WEBVIEW_POLL_MS)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+    // key() only reads translationPrefix.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authState, refetchStatus, t, translationPrefix, webview, webviewProcessId])
+
+  const startWebviewLogin = async () => {
+    if (!webview || webviewSubmitting.current) return
+    webviewSubmitting.current = true
+    notifyConnectedOnSuccess.current = false
+    setError(null)
+    setAuthState("WEBVIEW_STARTING")
+    try {
+      const result = await webview.start()
+      if (!result.processId) {
+        setError(t(key("errors.serverError")))
+        setAuthState("ERROR")
+        return
+      }
+      setWebviewProcessId(result.processId)
+      setWebviewRemoteView(result.remoteView === true)
+      setAuthState("WEBVIEW_WAITING")
+    } catch (value) {
+      setError(formatError(value))
+      setAuthState("ERROR")
+    } finally {
+      webviewSubmitting.current = false
+    }
+  }
+
+  const cancelWebviewLogin = () => {
+    const pid = webviewProcessId
+    setWebviewProcessId(null)
+    setWebviewRemoteView(false)
+    setError(null)
+    setAuthState("IDLE")
+    // Best effort: the attempt may already be over.
+    if (pid && webview) void webview.cancel(pid).catch(() => {})
+  }
+
   useEffect(() => {
     if (lostConfirmationAt === null) return
     const timer = setInterval(() => {
@@ -320,6 +503,7 @@ export function SidecarSessionPanel({
         setProcessId(null)
         setLogin("")
         setPassword("")
+        setExtraInputValue("")
         if (data.syncStatus === "SUCCESS") onConnected?.()
         else notifyConnectedOnSuccess.current = true
       })
@@ -345,6 +529,8 @@ export function SidecarSessionPanel({
   if (status.isLoading) return <PanelLoading />
 
   const lastSync = status.data?.lastSyncCompletedAt
+  // The last import that went through: a failed run since then must not read as a fresh sync.
+  const lastSuccessfulSync = status.data?.lastSuccessfulSyncAt ?? lastSync
   const startLogin = () => {
     setError(null)
     initiate.mutate(
@@ -352,6 +538,7 @@ export function SidecarSessionPanel({
         login,
         password,
         ...(extraField ? { [extraField.id]: extraValue } : {}),
+        ...(extraInput && extraInputValue.trim() ? { [extraInput.id]: extraInputValue.trim() } : {}),
         ...(rememberCredentials ? { remember } : {}),
       },
       { onSuccess: handleInitResult, onError: handleInitError }
@@ -364,7 +551,7 @@ export function SidecarSessionPanel({
         <PanelStatus
           tone={isSyncing ? "busy" : backgroundError ? "error" : "ok"}
           label={t(key("sessionActive"))}
-          meta={[lastSync && t("sync.panel.lastSync", { time: formatTimeAgo(lastSync) })]}
+          meta={[lastSuccessfulSync && t("sync.panel.lastSync", { time: formatTimeAgo(lastSuccessfulSync) })]}
           actions={
             <>
               <PanelDisconnect
@@ -451,7 +638,69 @@ export function SidecarSessionPanel({
         </PanelError>
       )}
 
-      {!connected && authState === "IDLE" && canReconnect && (
+      {!connected && webviewSupported && !webviewInProgress && (
+        <PanelForm
+          onSubmit={(event) => {
+            event.preventDefault()
+            void startWebviewLogin()
+          }}
+          actions={
+            <Button type="submit" size="xs" className={PANEL_ACTION} disabled={webviewPending}>
+              {webviewPending ? <RefreshCw className="animate-spin" /> : <LoginIcon />}
+              {webviewPending
+                ? t(key("connecting"))
+                : sessionExpired
+                  ? t(key("webview.reconnect"))
+                  : t(key("webview.connect"))}
+            </Button>
+          }
+        >
+          <p className="text-sm text-muted-foreground">{t(key("webview.hint"))}</p>
+        </PanelForm>
+      )}
+
+      {!connected && showRemoteView && webviewProcessId && remoteViewPath && (
+        // Full window, not a card: the remote page is drawn at 1:1 on a phone and on a desktop.
+        // A nested Radix dialog, so it stacks on the "Add account" dialog's focus trap.
+        <DialogPrimitive.Root open>
+          <DialogPrimitive.Portal>
+            <DialogPrimitive.Content
+              aria-describedby={undefined}
+              onEscapeKeyDown={(event) => event.preventDefault()}
+              className="fixed inset-0 z-50 flex flex-col bg-background"
+            >
+              <div
+                className="flex shrink-0 items-center justify-between gap-3 border-b border-border/60 px-3"
+                style={{ height: HEADER_PX }}
+              >
+                <DialogPrimitive.Title className="truncate text-sm font-semibold text-foreground">
+                  {t(key("webview.remoteWaiting"))}
+                </DialogPrimitive.Title>
+                <Button type="button" variant="outline" size="xs" onClick={cancelWebviewLogin}>
+                  {t("common.cancel")}
+                </Button>
+              </div>
+              <RemoteBrowserView processId={webviewProcessId} wsPath={remoteViewPath} />
+            </DialogPrimitive.Content>
+          </DialogPrimitive.Portal>
+        </DialogPrimitive.Root>
+      )}
+
+      {!connected && webviewInProgress && !showRemoteView && (
+        <PanelWaiting
+          icon={MonitorSmartphone}
+          title={authState === "WEBVIEW_FETCHING" ? t(key("webview.fetching")) : t(key("webview.waiting"))}
+          hint={authState === "WEBVIEW_WAITING" ? t(key("webview.waitingHint")) : undefined}
+        >
+          {authState === "WEBVIEW_WAITING" && (
+            <Button type="button" variant="outline" size="xs" onClick={cancelWebviewLogin}>
+              {t("common.cancel")}
+            </Button>
+          )}
+        </PanelWaiting>
+      )}
+
+      {!connected && !webviewSupported && authState === "IDLE" && canReconnect && (
         <PanelForm
           onSubmit={(event) => {
             event.preventDefault()
@@ -469,7 +718,7 @@ export function SidecarSessionPanel({
         </PanelForm>
       )}
 
-      {!connected && authState === "IDLE" && (
+      {!connected && !webviewSupported && authState === "IDLE" && (
         <PanelForm
           onSubmit={(event) => {
             event.preventDefault()
@@ -487,8 +736,11 @@ export function SidecarSessionPanel({
               id={`${fieldIdPrefix}-login`}
               className={PANEL_INPUT}
               autoComplete="username"
+              inputMode={loginDigits ? "numeric" : undefined}
+              pattern={loginDigits ? `[0-9]{${loginDigits}}` : undefined}
+              maxLength={loginDigits}
               value={login}
-              onChange={(event) => setLogin(event.target.value)}
+              onChange={(event) => setLogin(loginDigits ? event.target.value.replace(/\D/g, "") : event.target.value)}
               required
             />
           </PanelField>
@@ -517,6 +769,22 @@ export function SidecarSessionPanel({
                   </option>
                 ))}
               </NativeSelect>
+            </PanelField>
+          )}
+          {extraInput && (
+            <PanelField id={`${fieldIdPrefix}-${extraInput.id}`} label={extraInput.label} hint={extraInput.hint}>
+              <Input
+                id={`${fieldIdPrefix}-${extraInput.id}`}
+                className={PANEL_INPUT}
+                autoComplete="off"
+                inputMode={extraInput.digitsOnly ? "numeric" : undefined}
+                maxLength={extraInput.maxLength}
+                value={extraInputValue}
+                onChange={(event) =>
+                  setExtraInputValue(extraInput.digitsOnly ? event.target.value.replace(/\D/g, "") : event.target.value)
+                }
+                required={extraInput.required === true}
+              />
             </PanelField>
           )}
           {rememberCredentials && (
@@ -550,7 +818,7 @@ export function SidecarSessionPanel({
           }}
           step={{ icon: ShieldCheck, title: t(key("otpPrompt")) }}
           actions={
-            <Button type="submit" size="xs" className={PANEL_ACTION} disabled={complete.isPending || code.length < 4}>
+            <Button type="submit" size="xs" className={PANEL_ACTION} disabled={complete.isPending || code.length < minCode || code.length > maxCode}>
               {complete.isPending && <RefreshCw className="animate-spin" />}
               {complete.isPending ? t(key("validating")) : t(key("validate"))}
             </Button>
@@ -562,8 +830,8 @@ export function SidecarSessionPanel({
               className={PANEL_CODE_INPUT}
               inputMode="numeric"
               autoComplete="one-time-code"
-              pattern="[0-9]{4,10}"
-              maxLength={10}
+              pattern={`[0-9]{${minCode},${maxCode}}`}
+              maxLength={maxCode}
               value={code}
               onChange={(event) => setCode(event.target.value.replace(/\D/g, ""))}
               required

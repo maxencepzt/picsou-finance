@@ -55,12 +55,8 @@ export function SetupStepIntegrations() {
     }
   }
 
-  const hintKey =
-    count === 0
-      ? 'setup.integrations.hint.none'
-      : count === 1
-        ? 'setup.integrations.hint.some'
-        : 'setup.integrations.hint.some_other'
+  // i18next picks some_one / some_other from the count.
+  const hintKey = count === 0 ? 'setup.integrations.hint.none' : 'setup.integrations.hint.some'
 
   return (
     <SetupCard

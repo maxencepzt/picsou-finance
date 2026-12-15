@@ -401,6 +401,29 @@ sidecars:
     enabled: false
 ```
 
+### Native Rust connectors (`nativeSidecars`)
+
+Six pure-HTTP bank connectors (`bourso-auth`, `cic-auth`, `cmes-auth`,
+`degiro-auth`, `natixis-auth`, and `sofidy-auth`) are compiled natively into the
+Rust app binary. By default `nativeSidecars` stays `false` for backwards
+compatibility until the next release. Set `nativeSidecars: true` to run those
+six connectors in-process and stop deploying their deprecated Python sidecar
+pods:
+
+```yaml
+nativeSidecars: true
+```
+
+When `nativeSidecars: true`:
+
+- The app container receives `APP_NATIVE_SIDECARS="true"`.
+- No Deployment, Service, NetworkPolicy, or default `<BANK>_AUTH_URL` variable
+  is rendered for those six connectors.
+- Explicit `app.env.<BANK>_AUTH_URL` or `app.extraEnv` overrides still take
+  precedence if you want to route one of them to an external sidecar.
+- Browser-based and remaining Python sidecars (`bnp-auth`, `amex-auth`,
+  `revolut-auth`, `tr-auth`, `fortuneo-auth`, etc.) are unaffected.
+
 Sidecar Service names stay single-label (`<release>-bourso-auth`) and the app
 reaches them in its own namespace: the backend accepts plain HTTP to a sidecar
 on such a name or loopback; other hosts require HTTPS. Fullnames must start with
@@ -428,9 +451,9 @@ names never collide.
 ### Keeping up with the Compose file
 
 `sync-sidecars.sh` compares the `*-auth` services of `docker/docker-compose.yml`
-with the `sidecars` map. It reads each sidecar's URL variable and port from the
-`app.sidecars.*.url` entries of `backend/src/main/resources/application.yml` (override with
-`--app-config`; requires [yq](https://github.com/mikefarah/yq) v4):
+with the `sidecars` map. It reads each sidecar's URL variable and port from
+`backend-rs/src/sidecars.tsv` (override with `--sidecars`; requires
+[yq](https://github.com/mikefarah/yq) v4):
 
 ```bash
 charts/picsou/sync-sidecars.sh --check   # report, exit 2 on differences
@@ -443,7 +466,8 @@ missing from the chart with volumes, networks, `init` or more variables needs a
 chart change by hand.
 Every sidecar the chart already lists is checked against its own entry, and
 reported as `drift` when the entry misses what Compose has: volumes without
-`persistence.enabled`, `init: true` without `shareProcessNamespace: true`, or a
+`persistence.enabled`, `init: true` without `shareProcessNamespace: true`,
+`shm_size` without `shm.sizeLimit`, or a
 variable in neither `env` nor `extraEnv`. Compose networks are not compared:
 NetworkPolicies isolate every sidecar the same way. Other unsupported keys still
 warn. These checks detect missing chart capabilities, not equivalence of individual
@@ -476,7 +500,11 @@ are left out of the published chart until it supports them.
 
 Enabled by default, they mirror the Compose isolation: only the app pod may reach
 the sidecars, and only the app and the migration Job may reach the bundled
-PostgreSQL. Sidecars keep unrestricted egress to their providers. To also
+PostgreSQL. Sidecars keep unrestricted egress to their providers, except `amex-auth`: a
+member drives a browser in that pod, so it only gets DNS and public HTTPS (TCP 443), with
+private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`, cloud metadata), CGNAT and
+loopback ranges blocked, which covers the usual pod and service CIDRs. Tune it with
+`networkPolicy.amexEgress` (`dnsNamespace`, `extraBlockedCidrs`, `enabled`). To also
 restrict who reaches the app, list the ingress controller in
 `networkPolicy.appIngressFrom`. For database backups, use `kubectl exec` into
 the PostgreSQL pod as shown under Upgrades; separate backup pods are blocked.
@@ -497,10 +525,13 @@ The test pod uses `global.imagePullSecrets` and the app's `nodeSelector`,
 - **One app replica.** Flyway and the `ReadWriteOnce` `/data` volume rule out
   more; rendering fails above one replica. Zero scales the app down. The Deployment
   uses the `Recreate` strategy to prevent overlapping versions.
-- **Pod Security `baseline`, not `restricted`.** The app and the migration Job run
-  as uid 1000 with `runAsNonRoot`, but PostgreSQL starts as root before dropping
-  privileges and the sidecar images declare non-numeric users, so `runAsNonRoot`
-  cannot be verified for them. The namespace must allow `baseline`.
+- **Pod Security `baseline` with bundled PostgreSQL or sidecars.** The app, the
+  migration Job and the `test-health` pod run as numeric non-root UIDs with
+  `runAsNonRoot`, `seccompProfile: RuntimeDefault` and `capabilities.drop: [ALL]`
+  (meeting `restricted`), so a deployment with `postgresql.enabled=false`,
+  `nativeSidecars=true` and browser sidecars disabled complies with `restricted`.
+  Bundled PostgreSQL starts as root before dropping privileges and sidecar images
+  declare non-numeric users, so `baseline` is still required when they are enabled.
 - **`/data` ownership.** The app pod sets `fsGroup: 1000` with
   `fsGroupChangePolicy: OnRootMismatch`, so Kubernetes hands an existing root-owned
   volume to group 1000 on the first mount. A storage driver that ignores `fsGroup`
@@ -513,8 +544,8 @@ The test pod uses `global.imagePullSecrets` and the app's `nodeSelector`,
   its URL in Admin → Settings.
 
 The app has a startup probe on `/actuator/health/liveness` (every 10 s, 30 failures:
-five minutes for the JVM and Flyway). Flyway runs during startup, so a database that is
-unreachable then fails startup: the JVM exits and the kubelet restarts the container, with
+five minutes for the migrations). They run during startup, so a database that is
+unreachable then fails startup: the process exits and the kubelet restarts the container, with
 back-off, until the database answers. Once the app has started, liveness uses the same
 endpoint, which ignores the database, so a later outage does not restart it, and HTTP
 readiness on `/actuator/health` holds traffic until the database is back. PostgreSQL
@@ -547,9 +578,13 @@ See [`values.yaml`](values.yaml), every key is commented. The main ones:
 | `app.enableBanking.existingSecret` | `""` | Secret holding the Enable Banking private key, mounted `0440` root:`fsGroup`; rendering fails without `app.podSecurityContext.fsGroup` |
 | `app.persistence.size` | `1Gi` | `/data` volume (generated secrets, keys) |
 | `ingress.*` / `httpRoute.*` | disabled | Exposure, TLS on the controller |
+| `nativeSidecars` | `false` | Run the 6 pure-HTTP bank connectors natively in-process (`APP_NATIVE_SIDECARS=true`) and omit their Python sidecar pods |
 | `sidecars.<name>.enabled` | `true` | Deploy this sidecar |
 | `postgresql.enabled` | `true` | Bundled single-instance PostgreSQL |
 | `postgresql.pgdata` | `/var/lib/postgresql/data/pgdata` | Data directory inside the volume; set `/var/lib/postgresql/data` for Compose root-layout imports |
 | `externalDatabase.*` | | Connection to your own PostgreSQL |
 | `migrationJob.enabled` | `true` | Pre-upgrade migrate and verify Job |
 | `networkPolicy.enabled` | `true` | Restrict access to sidecars and database |
+| `networkPolicy.amexEgress.enabled` | `true` | Limit `amex-auth` egress to DNS and public HTTPS |
+| `networkPolicy.amexEgress.dnsNamespace` | `kube-system` | Namespace of the cluster DNS |
+| `networkPolicy.amexEgress.extraBlockedCidrs` | `[]` | Extra CIDRs `amex-auth` may not reach |

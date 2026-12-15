@@ -9,6 +9,7 @@ import base64
 import copy
 import hashlib
 import io
+import json
 import logging
 import os
 import unittest
@@ -60,6 +61,11 @@ class FakeNatixis:
         self.authorize_html = AUTHORIZE_HTML
         self.password_status = 201
         self.code_status = 201
+        # A new device is asked to register a passkey until it puts it off ("later").
+        self.passkey_required = False
+        self.skip_status = 201
+        self.skip_honoured = True
+        self.skip_body = None
         self.token_status = 200
         self.api_status = 200
         self.fund_status = 200
@@ -75,6 +81,9 @@ class FakeNatixis:
         self.investment_demand = copy.deepcopy(INVESTMENT_DEMAND)
         self.returned_refresh_token = REFRESH_TOKEN
         self.oauth_state = None
+        self.idp_override = None
+        self.expected_company_number = None
+        self.mode_searches = []
         self.requests = []
 
     def transport(self) -> httpx.MockTransport:
@@ -119,9 +128,22 @@ class FakeNatixis:
         return httpx.Response(404)
 
     def idp(self, request: httpx.Request, path: str) -> httpx.Response:
+        if self.idp_override is not None:
+            overridden = self.idp_override(request, path)
+            if overridden is not None:
+                return overridden
         if request.headers.get("x-csrf-token") != CSRF:
             return httpx.Response(403, json={"errors": [{"code": "csrf"}]})
         if path == "/auth/v1/authenticationModes/search":
+            body = json.loads(request.content)
+            self.mode_searches.append(body)
+            if self.expected_company_number is not None:
+                company = body.get("companyNumber")
+                if company is None:
+                    return httpx.Response(200, json={"items": [{"mode": "PASSWORD_COMPANY_NUMBER"}]})
+                if type(company) is int and company == self.expected_company_number:
+                    return httpx.Response(200, json={"items": [{"mode": "PASSWORD"}]})
+                return httpx.Response(200, json={"items": [{"mode": "PASSWORD_COMPANY_NUMBER"}]})
             return httpx.Response(200, json=self.login_modes)
         if path == "/auth/v1/authenticate":
             return httpx.Response(self.password_status, json={"link": {"href": "/x", "rel": "MFA"}})
@@ -143,7 +165,14 @@ class FakeNatixis:
             if self.code_status != 201:
                 return httpx.Response(self.code_status, json={"errors": [{"code": "invalid_code"}]})
             return httpx.Response(201, json={"id": VERIFICATION_ID})
+        if path == "/auth/v1/profiles/me/webauthnRegistrations/CURRENT/skip":
+            self.skip_body = json.loads(request.content)
+            if self.skip_status == 201 and self.skip_honoured:
+                self.passkey_required = False
+            return httpx.Response(self.skip_status)
         if path == "/auth/v1/profiles/me/verifications":
+            if self.passkey_required:
+                return httpx.Response(403, json={"errors": [{"code": "WEBAUTHN_REGISTRATION_REQUIRED"}]})
             return httpx.Response(201, json={"saml": {
                 "encodedValue": SAML_VALUE,
                 "serviceProviderUrl": self.service_provider_url,
@@ -348,6 +377,49 @@ class HappyPathTest(SidecarTestCase):
         state = self.main.parse_session(response.json()["sessionState"])
         self.assertEqual(state["refreshToken"], "rotated-refresh-token")
 
+    def test_rotation_survives_a_failed_read_but_never_overrides_an_expiry(self):
+        session = self.login().json()["sessionState"]
+        self.fake.returned_refresh_token = "replacement"
+        for status, code in ((503, "UPSTREAM_UNAVAILABLE"), (429, "RATE_LIMITED"), (403, "UPSTREAM_FORMAT_CHANGED")):
+            with self.subTest(status=status):
+                self.fake.api_status = status
+                response = self.post("/positions", {"sessionState": session})
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(set(body), {"sessionState", "collectionError"})
+                self.assertEqual(body["collectionError"], code)
+                self.assertEqual(main.parse_session(body["sessionState"]),
+                                 {**main.parse_session(session), "refreshToken": "replacement"})
+        self.fake.api_status = 401
+        response = self.post("/positions", {"sessionState": session})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json(), {"detail": "SESSION_EXPIRED"})
+
+    def test_rotation_survives_response_validation(self):
+        session = self.login().json()["sessionState"]
+        self.fake.returned_refresh_token = "replacement"
+        invalid = {"plans": [], "operationsFrom": {}, "operations": []}
+        with mock.patch.object(main, "collect_plans", return_value=invalid):
+            response = self.post("/positions", {"sessionState": session})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["collectionError"], "UPSTREAM_FORMAT_CHANGED")
+        self.assertNotIn("plans", response.json())
+        self.assertEqual(main.parse_session(response.json()["sessionState"])["refreshToken"], "replacement")
+
+    def test_rotated_session_survives_the_positions_deadline(self):
+        session = self.login().json()["sessionState"]
+        self.fake.returned_refresh_token = "replacement"
+
+        async def stalled_read(*args):
+            await asyncio.sleep(2)
+
+        with mock.patch.object(main, "POSITIONS_DEADLINE_SECONDS", 0.2), \
+                mock.patch.object(main, "collect_plans", stalled_read):
+            response = self.post("/positions", {"sessionState": session})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["collectionError"], "UPSTREAM_UNAVAILABLE")
+        self.assertEqual(main.parse_session(response.json()["sessionState"])["refreshToken"], "replacement")
+
     def test_voice_is_used_when_sms_is_not_offered(self):
         self.fake.strong_modes["items"] = [m for m in self.fake.strong_modes["items"] if m["id"] == "VOICE"]
         self.assertEqual(self.initiate().json()["mfaType"], "VOICE")
@@ -419,6 +491,23 @@ class ErrorCodeTest(SidecarTestCase):
         self.fake.strong_modes["items"] = []
         self.assertDetail(self.initiate(), 501, "MFA_TYPE_UNSUPPORTED")
 
+    def test_passkey_registration_is_put_off(self):
+        self.fake.passkey_required = True
+        response = self.login()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.fake.skip_body, {"duration": "SHORT", "reason": "BY_USER"})
+        self.assertIn("sessionState", response.json())
+
+    def test_passkey_registration_that_cannot_be_put_off(self):
+        for status, honoured in ((403, True), (201, False)):
+            with self.subTest(skip_status=status, honoured=honoured):
+                self.fake.passkey_required = True
+                self.fake.skip_status = status
+                self.fake.skip_honoured = honoured
+                self.fake.skip_body = None
+                self.assertDetail(self.login(), 502, "UPSTREAM_FORMAT_CHANGED")
+                self.assertIsNotNone(self.fake.skip_body)
+
     def test_throttled_login(self):
         self.fake.password_status = 429
         self.assertDetail(self.initiate(), 429, "RATE_LIMITED")
@@ -457,6 +546,12 @@ class ErrorCodeTest(SidecarTestCase):
         session = self.login().json()["sessionState"]
         self.fake.token_status = 400
         self.assertDetail(self.post("/positions", {"sessionState": session}), 401, "SESSION_EXPIRED")
+
+    def test_an_unusable_refresh_token_never_replaces_the_session(self):
+        session = self.login().json()["sessionState"]
+        for token in ("", "  ", "x" * 10_000):
+            self.fake.returned_refresh_token = token
+            self.assertDetail(self.post("/positions", {"sessionState": session}), 502, "UPSTREAM_FORMAT_CHANGED")
 
     def test_api_refuses_the_token(self):
         session = self.login().json()["sessionState"]
@@ -573,7 +668,7 @@ class LogHygieneTest(SidecarTestCase):
 
     SENSITIVE = (EMAIL, PASSWORD, CODE, CSRF, SAML_VALUE, AUTH_CODE, ACCESS_TOKEN, REFRESH_TOKEN, VERIFICATION_ID)
 
-    def test_no_sensitive_value_is_logged(self):
+    def _capture_logs(self, fn):
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
         handler.setLevel(logging.DEBUG)
@@ -584,6 +679,15 @@ class LogHygieneTest(SidecarTestCase):
             lg.addHandler(handler)
             lg.setLevel(logging.DEBUG)
         try:
+            result = fn()
+        finally:
+            for lg, level in zip(loggers, levels):
+                lg.removeHandler(handler)
+                lg.setLevel(level)
+        return result, stream.getvalue()
+
+    def test_no_sensitive_value_is_logged(self):
+        def run():
             session = self.login().json()["sessionState"]
             self.post("/positions", {"sessionState": session})
             process_id = self.initiate().json()["processId"]
@@ -594,16 +698,116 @@ class LogHygieneTest(SidecarTestCase):
             with mock.patch.object(self.main, "collect_plans", side_effect=RuntimeError(REFRESH_TOKEN)):
                 self.fake.token_status = 200
                 self.post("/positions", {"sessionState": session})
-        finally:
-            for lg, level in zip(loggers, levels):
-                lg.removeHandler(handler)
-                lg.setLevel(level)
+                self.fake.returned_refresh_token = "replacement-secret"
+                rotated = self.post("/positions", {"sessionState": session})
+                self.assertEqual(rotated.json()["collectionError"], "INTERNAL_ERROR")
 
-        logged = stream.getvalue()
+        _, logged = self._capture_logs(run)
         self.assertTrue(logged, "the test captured no log at all")
+        self.assertNotIn("replacement-secret", logged)
         for value in self.SENSITIVE:
             with self.subTest(value=value):
                 self.assertNotIn(value, logged)
+
+    def test_login_step_rejections_log_sanitized_error_codes(self):
+        body_secret = "upstream-message-must-not-be-logged"
+        cases = [
+            ("login modes", "/auth/v1/authenticationModes/search", False, 403, "LOGIN_MODES_DENIED", 401, "INVALID_CREDENTIALS", "initiate", False),
+            ("password", "/auth/v1/authenticate", False, 403, "PASSWORD_BLOCKED", 401, "INVALID_CREDENTIALS", "initiate", False),
+            ("password", "/auth/v1/authenticate", False, 418, "PASSWORD_UNEXPECTED", 502, "UPSTREAM_FORMAT_CHANGED", "initiate", False),
+            ("second factor check", "/auth/v1/multiFactorsAuthenticate", False, 403, "MFA_CHECK_DENIED", 502, "UPSTREAM_FORMAT_CHANGED", "initiate", False),
+            ("second factor modes", "/auth/v1/strongAuthenticationModes", False, 403, "MODES_FORBIDDEN", 502, "UPSTREAM_FORMAT_CHANGED", "initiate", False),
+            ("code request", "/auth/v1/strongAuthentications", False, 403, "OTP_CHANNEL_DISABLED", 502, "UPSTREAM_FORMAT_CHANGED", "initiate", False),
+            ("code check", "/auth/v1/strongAuthentications/attempt-1/verifications", False, 400, "invalid_code", 400, "INVALID_OTP", "complete", False),
+            ("code check", "/auth/v1/strongAuthentications/attempt-1/verifications", False, 202, "UNEXPECTED_OK", 502, "UPSTREAM_FORMAT_CHANGED", "complete", False),
+            ("second factor", "/auth/v1/multiFactorsAuthenticate", True, 403, "MFA_SESSION_REJECTED", 502, "UPSTREAM_FORMAT_CHANGED", "complete", False),
+            ("profile check", "/auth/v1/profiles/me/verifications", False, 403, "PROFILE_BLOCKED", 502, "UPSTREAM_FORMAT_CHANGED", "complete", False),
+            ("passkey registration skip", "/auth/v1/profiles/me/webauthnRegistrations/CURRENT/skip", False, 403, "SKIP_REFUSED", 502, "UPSTREAM_FORMAT_CHANGED", "complete", True),
+        ]
+        for step, target_path, need_strong, up_status, up_code, wire_status, wire_detail, route, need_passkey in cases:
+            with self.subTest(step=step, status=up_status):
+                self.fake.passkey_required = need_passkey
+                self.fake.idp_override = None
+                process_id = self.initiate().json()["processId"] if route == "complete" else None
+
+                def override(request, path, tp=target_path, ns=need_strong, st=up_status, uc=up_code):
+                    if path == tp and (not ns or "strong-authentication" in request.headers):
+                        return httpx.Response(st, json={"errors": [{"code": uc, "message": body_secret}]})
+                    return None
+
+                self.fake.idp_override = override
+                response, logged = self._capture_logs(
+                    lambda r=route, pid=process_id: self.initiate() if r == "initiate"
+                    else self.post("/complete", {"processId": pid, "code": CODE})
+                )
+                self.assertEqual(response.status_code, wire_status)
+                self.assertEqual(response.json(), {"detail": wire_detail})
+                self.assertIn(f"{step} answered {up_status} codes=[{up_code}]", logged)
+                self.assertNotIn(body_secret, logged)
+                for secret in self.SENSITIVE:
+                    self.assertNotIn(secret, logged)
+
+        # Unhonoured passkey skip logs the retried profile check's error code.
+        self.fake.idp_override = None
+        self.fake.passkey_required = True
+        self.fake.skip_honoured = False
+        response, logged = self._capture_logs(self.login)
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json(), {"detail": "UPSTREAM_FORMAT_CHANGED"})
+        self.assertIn("profile check answered 403 codes=[WEBAUTHN_REGISTRATION_REQUIRED]", logged)
+
+    def test_error_code_sanitization_and_empty_omission(self):
+        max_len = "A" * 64
+        too_long = "B" * 65
+        dirty = httpx.Response(403, json={"errors": [
+            {"code": ""}, {"code": "has space"}, {"code": "has-hyphen"}, {"code": "saver@example.org"},
+            {"code": "line1\nline2"}, {"code": "TRAILING\n"}, {"code": "caf\u00e9"}, {"code": too_long},
+            {"code": max_len}, {"code": "CODE_2"}, {"code": "CODE_3"}, {"code": "CODE_4"},
+            {"code": "CODE_5"}, {"code": "CODE_6_DROPPED"},
+        ]})
+        msg = self.main._status_message("profile check", dirty)
+        self.assertEqual(msg, f"profile check answered 403 codes=[{max_len}, CODE_2, CODE_3, CODE_4, CODE_5]")
+        for empty in (httpx.Response(403, text="not json"), httpx.Response(403, json=[]),
+                      httpx.Response(403, json={"errors": "bad"}), httpx.Response(403, json={"errors": [{"code": "bad-code"}]})):
+            self.assertEqual(self.main._status_message("profile check", empty), "profile check answered 403")
+
+    def test_multi_company_login_with_company_number(self):
+        self.fake.expected_company_number = 420001
+        # Missing companyNumber -> 401 INVALID_CREDENTIALS (not MFA_TYPE_UNSUPPORTED)
+        missing = self.post("/initiate", {"email": EMAIL, "password": PASSWORD})
+        self.assertEqual(missing.status_code, 401)
+        self.assertEqual(missing.json(), {"detail": "INVALID_CREDENTIALS"})
+
+        # Wrong companyNumber -> 401 INVALID_CREDENTIALS, never logged
+        wrong, logged = self._capture_logs(
+            lambda: self.post("/initiate", {"email": EMAIL, "password": PASSWORD, "companyNumber": 987654321})
+        )
+        self.assertEqual(wrong.status_code, 401)
+        self.assertEqual(wrong.json(), {"detail": "INVALID_CREDENTIALS"})
+        self.assertNotIn("987654321", logged)
+
+        # Valid integer companyNumber -> retries search with integer and proceeds to SMS code
+        self.fake.mode_searches.clear()
+        ok = self.post("/initiate", {"email": EMAIL, "password": PASSWORD, "companyNumber": 420001})
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()["mfaType"], "SMS")
+        self.assertEqual(
+            self.fake.mode_searches,
+            [
+                {"emailOrServerCode": EMAIL},
+                {"emailOrServerCode": EMAIL, "companyNumber": 420001},
+            ],
+        )
+        # Complete flow still finishes cleanly
+        completed = self.post("/complete", {"processId": ok.json()["processId"], "code": CODE})
+        self.assertEqual(completed.status_code, 200, completed.text)
+
+    def test_invalid_company_number_values_are_rejected(self):
+        for bad in ("420001", 0, -5, True, 12.5, 10**15):
+            with self.subTest(bad=bad):
+                res = self.post("/initiate", {"email": EMAIL, "password": PASSWORD, "companyNumber": bad})
+                self.assertEqual(res.status_code, 400)
+                self.assertEqual(res.json(), {"detail": "INVALID_DATA"})
 
 
 if __name__ == "__main__":

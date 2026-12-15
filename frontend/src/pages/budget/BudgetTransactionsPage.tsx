@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router'
-import { useQueryClient } from '@tanstack/react-query'
 import { Receipt } from 'lucide-react'
 import { toast } from 'sonner'
 import { EmptyState } from '@/components/shared/EmptyState'
@@ -35,15 +34,12 @@ function endOfMonth(d: Date) {
   return `${last.getFullYear()}-${String(last.getMonth() + 1).padStart(2, '0')}-${String(last.getDate()).padStart(2, '0')}`
 }
 
-const now = new Date()
-
 export function BudgetTransactionsPage() {
   const { t } = useTranslation()
-  const qc = useQueryClient()
   const navigate = useNavigate()
 
-  const [from, setFrom] = useState(startOfMonth(now))
-  const [to, setTo] = useState(endOfMonth(now))
+  const [from, setFrom] = useState(() => startOfMonth(new Date()))
+  const [to, setTo] = useState(() => endOfMonth(new Date()))
   const [accountId, setAccountId] = useState<number | undefined>()
   const [categoryId, setCategoryId] = useState<number | undefined>()
   const [peerLoanTx, setPeerLoanTx] = useState<Transaction | null>(null)
@@ -59,15 +55,7 @@ export function BudgetTransactionsPage() {
   const logoUrlFor = useMerchantLogoUrl()
 
   function handleCategorize(txId: number, catId: number) {
-    categorizeMutation.mutate(
-      { id: txId, data: { categoryId: catId, createRule: false } },
-      {
-        onSuccess: () => {
-          qc.invalidateQueries({ queryKey: ['budget'] })
-          refetch()
-        },
-      },
-    )
+    categorizeMutation.mutate({ id: txId, data: { categoryId: catId, createRule: false } })
   }
 
   return (

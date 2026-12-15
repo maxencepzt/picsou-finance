@@ -113,22 +113,26 @@ export function HoldingsTable({ holdings, onEdit, onDelete }: HoldingsTableProps
                     <div className="inline-flex items-center gap-1">
                       {onEdit && (
                         <Button
+                          type="button"
                           variant="ghost"
                           size="icon"
                           className="text-muted-foreground hover:text-foreground"
+                          aria-label={t('common.edit')}
                           onClick={() => onEdit(h)}
                         >
-                          <Pencil className="size-4" />
+                          <Pencil className="size-4" aria-hidden="true" />
                         </Button>
                       )}
                       {onDelete && (
                         <Button
+                          type="button"
                           variant="ghost"
                           size="icon"
                           className="text-muted-foreground hover:text-destructive"
+                          aria-label={t('common.delete')}
                           onClick={() => onDelete(h)}
                         >
-                          <Trash2 className="size-4" />
+                          <Trash2 className="size-4" aria-hidden="true" />
                         </Button>
                       )}
                     </div>

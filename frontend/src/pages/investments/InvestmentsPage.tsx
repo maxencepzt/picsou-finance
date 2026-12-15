@@ -54,8 +54,12 @@ export function InvestmentsPage() {
   const accountIds = useMemo(() => investmentAccounts.map((a) => a.id), [investmentAccounts])
 
   const realized = useRealizedPnls(accountIds)
-  const { data: history } = useHistory(accountIds, RANGE_MONTHS[range])
-  const { data: intraday } = useNetWorthIntraday(accountIds, range === '24H')
+  const { data: history, isFetching: isHistoryFetching } = useHistory(accountIds, RANGE_MONTHS[range])
+  const { data: intraday, isFetching: isIntradayFetching } = useNetWorthIntraday(accountIds, range === '24H')
+  // The skeleton covers the first load only; a fetched empty series is the "no history" state.
+  const chartLoading = range === '24H'
+    ? intraday === undefined && isIntradayFetching
+    : history === undefined && isHistoryFetching
 
   const sources = useMemo<RealizedSource[]>(() => investmentAccounts.flatMap((a, i) => {
     // Guarded: demo mode answers an unhandled endpoint with {}.
@@ -137,7 +141,7 @@ export function InvestmentsPage() {
             </div>
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col">
-            <NetWorthChart data={history ?? []} intraday={intraday ?? []} range={range} totalLabel={t('investments.value')} />
+            <NetWorthChart data={history ?? []} intraday={intraday ?? []} range={range} totalLabel={t('investments.value')} loading={chartLoading} />
           </CardContent>
         </Card>
         <ConcentrationCard lines={lines} />

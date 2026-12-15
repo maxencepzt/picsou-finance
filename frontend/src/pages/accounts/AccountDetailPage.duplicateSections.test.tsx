@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { describe, it, expect, vi, beforeEach, type MockInstance } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import type { Account, HoldingResponse } from '@/types/api'
@@ -27,9 +27,11 @@ vi.mock('@/features/accounts/hooks', () => ({
   useUpdateHolding: () => idle,
   useImportTRTransactions: () => idle,
 }))
+vi.mock('@/components/accounts/PinToDashboardButton', () => ({ PinToDashboardButton: () => null }))
 vi.mock('@/features/budget/hooks', () => ({
   useCategories: () => ({ data: [] }),
   useCategorize: () => idle,
+  useMerchantLogoUrl: () => () => null,
 }))
 vi.mock('@/features/history/hooks', () => ({ useHistory: () => ({ data: undefined }) }))
 vi.mock('@/features/savings/hooks', () => ({ useSavingsSuggestions: () => ({ data: undefined }) }))
@@ -70,7 +72,11 @@ vi.mock('@/features/savings/SavingsConfigSection', () => ({ SavingsConfigSection
 vi.mock('react-router', () => ({
   useParams: () => ({ id: '7' }),
   useNavigate: () => vi.fn(),
+  useLocation: () => ({ pathname: '/accounts/7', search: '', state: null }),
   useSearchParams: () => [new URLSearchParams(), vi.fn()],
+  Link: ({ to, children, ...props }: { to: string; children?: React.ReactNode }) => (
+    <a href={to} {...props}>{children}</a>
+  ),
 }))
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({

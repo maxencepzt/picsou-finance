@@ -84,13 +84,24 @@ function AiCallsDialog() {
                   <Fragment key={call.id}>
                     <tr
                       className="cursor-pointer border-b border-border last:border-0 hover:bg-muted/50"
-                      aria-expanded={expandedId === call.id}
                       onClick={() =>
                         setExpandedId((prev) => (prev === call.id ? null : call.id))
                       }
                     >
                       <td className="px-3 py-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                        {new Date(call.createdAt).toLocaleString(locale)}
+                        <button
+                          type="button"
+                          aria-expanded={expandedId === call.id}
+                          // The time alone repeats across rows: the merchant tells the calls apart.
+                          aria-label={[new Date(call.createdAt).toLocaleString(locale), call.merchantLabel].filter(Boolean).join(' · ')}
+                          className="rounded-sm text-left hover:text-foreground"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setExpandedId((prev) => (prev === call.id ? null : call.id))
+                          }}
+                        >
+                          {new Date(call.createdAt).toLocaleString(locale)}
+                        </button>
                       </td>
                       <td className="max-w-[160px] truncate px-3 py-2 font-medium">
                         {call.merchantLabel ?? <span className="text-muted-foreground">—</span>}

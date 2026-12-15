@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx"
 import { twMerge } from "tailwind-merge"
+import type { TFunction } from "i18next"
 import { useAppStore, type DateFormat } from "@/stores/app-store"
 import { DEFAULT_LOCALE, resolveLocale } from "@/i18n/locales"
 
@@ -52,19 +53,70 @@ export function localeFromLanguage(language: string | null | undefined): string 
   return resolveLocale(language).intlLocale
 }
 
+const MAX_INTL_CACHE_SIZE = 64
+
+function getCached<T>(cache: Map<string, T>, key: string, create: () => T): T {
+  const hit = cache.get(key)
+  if (hit !== undefined) return hit
+  const value = create()
+  if (cache.size >= MAX_INTL_CACHE_SIZE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.set(key, value)
+  return value
+}
+
+const normalizedLocaleCache = new Map<string, string>()
+const numberFormatCache = new Map<string, Intl.NumberFormat>()
+const dateTimeFormatCache = new Map<string, Intl.DateTimeFormat>()
+const regionDisplayNamesCache = new Map<string, Intl.DisplayNames>()
+
 /** Exported for `lib/money.ts`, the only other place allowed to build an Intl currency format. */
 export function normalizeIntlLocale(locale: string): string {
-  try {
-    return Intl.NumberFormat.supportedLocalesOf(locale).length > 0 ? locale : DEFAULT_LOCALE.intlLocale
-  } catch {
-    return DEFAULT_LOCALE.intlLocale
-  }
+  return getCached(normalizedLocaleCache, locale, () => {
+    try {
+      return Intl.NumberFormat.supportedLocalesOf(locale).length > 0 ? locale : DEFAULT_LOCALE.intlLocale
+    } catch {
+      return DEFAULT_LOCALE.intlLocale
+    }
+  })
+}
+
+/** Bounded cache of `Intl.NumberFormat` instances keyed by caller-defined shape + normalized locale. */
+export function getCachedNumberFormat(
+  locale: string,
+  shapeKey: string,
+  options?: Intl.NumberFormatOptions,
+): Intl.NumberFormat {
+  const safeLocale = normalizeIntlLocale(locale)
+  return getCached(numberFormatCache, `${safeLocale}|${shapeKey}`, () => new Intl.NumberFormat(safeLocale, options))
+}
+
+/**
+ * Bounded cache of `Intl.DateTimeFormat` instances keyed by locale, active timezone signature,
+ * and caller-defined shape. Including the Jan/Jul offset pair avoids freezing the host timezone
+ * across OS timezone changes or `TZ` env switches while staying immune to fake system clocks.
+ */
+export function getCachedDateTimeFormat(
+  locale: string,
+  shapeKey: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const safeLocale = normalizeIntlLocale(locale)
+  const tzKey = options.timeZone
+    ?? `${new Date(2026, 0, 1).getTimezoneOffset()}:${new Date(2026, 6, 1).getTimezoneOffset()}`
+  return getCached(
+    dateTimeFormatCache,
+    `${safeLocale}|${tzKey}|${shapeKey}`,
+    () => new Intl.DateTimeFormat(safeLocale, options),
+  )
 }
 
 /**
  * Swaps ICU's narrow no-break space (U+202F, the French digit-group and percent separator) for a
- * plain one. Geist has no U+202F glyph, so the browser drew a fallback sliver and "51 646,95 €"
- * read as "51646,95 €". U+00A0 is in the font and does not break a line either.
+ * plain non-breaking space. Fonts without a U+202F glyph fall back to a system sliver so
+ * "51 646,95 €" can read as "51646,95 €". U+00A0 is in the bundled font and does not break lines.
  */
 export function withDrawableSpaces(formatted: string): string {
   return formatted.replace(/\u202f/g, '\u00a0')
@@ -74,14 +126,56 @@ export function withDrawableSpaces(formatted: string): string {
 // amount on screen goes through the formatter that knows whether amounts are hidden. Reaching for
 // a raw currency format is now a compile error rather than a silent leak during a demo.
 
+const ISO_COUNTRY_CODE = /^[A-Z]{2}$/
+
 /** ISO 3166-1 alpha-2 code → localized country name (e.g. "EE" → "Estonia"). Falls back to the raw code for an unknown/invalid one. */
 export function formatCountryName(code: string, locale = getLocale()): string {
   try {
-    const name = new Intl.DisplayNames([normalizeIntlLocale(locale)], { type: 'region' }).of(code)
+    const safeLocale = normalizeIntlLocale(locale)
+    const displayNames = getCached(
+      regionDisplayNamesCache,
+      safeLocale,
+      () => new Intl.DisplayNames([safeLocale], { type: 'region' }),
+    )
+    const name = displayNames.of(code)
     return name && name !== code ? name : code
   } catch {
     return code
   }
+}
+
+/**
+ * Translates a country slice key using `holdings.insight.countryNames.<code>` first (preserving
+ * custom entries such as `other` and `XU`), then falling back to `Intl.DisplayNames` in the
+ * user's language for any ISO 3166-1 alpha-2 code missing from the static locale table.
+ */
+export function translateCountryName(
+  t: TFunction,
+  code: string,
+  language?: string,
+): string {
+  const key = `holdings.insight.countryNames.${code}`
+  const translated = t(key, code)
+  if (translated !== code && translated !== key) {
+    return translated
+  }
+  if (ISO_COUNTRY_CODE.test(code)) {
+    return formatCountryName(code, language ? localeFromLanguage(language) : getLocale())
+  }
+  return code
+}
+
+/** Translates a sector or country slice key, with `Intl.DisplayNames` fallback for countries. */
+export function translateInsightLabel(
+  t: TFunction,
+  labelNs: string,
+  raw: string,
+  language?: string,
+): string {
+  if (labelNs === 'holdings.insight.countryNames') {
+    return translateCountryName(t, raw, language)
+  }
+  return t(`${labelNs}.${raw}`, raw)
 }
 
 /**
@@ -97,6 +191,20 @@ export function toDate(dateStr: string): Date {
   return /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? new Date(`${dateStr}T00:00:00`) : new Date(dateStr)
 }
 
+/**
+ * Formats a `Date` as a local calendar `yyyy-MM-dd` string.
+ *
+ * Counterpart to {@link toDate}: `date.toISOString().slice(0, 10)` converts to UTC first, so
+ * local-midnight dates and timestamps just after local midnight shift to the previous day east of
+ * UTC (and late-evening timestamps shift to the next day west of UTC).
+ */
+export function toLocalIsoDate(date: Date = new Date()): string {
+  const year = String(date.getFullYear()).padStart(4, '0')
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
 export function formatDate(dateStr: string | null | undefined, locale = getLocale(), format?: DateFormat): string {
   if (!dateStr) return '—'
   const resolvedFormat = format ?? useAppStore.getState().dateFormat
@@ -107,7 +215,7 @@ export function formatDate(dateStr: string | null | undefined, locale = getLocal
     const year = d.getFullYear()
     return `${day}-${month}-${year}`
   }
-  return new Intl.DateTimeFormat(locale, { day: '2-digit', month: '2-digit', year: 'numeric' }).format(toDate(dateStr))
+  return getCachedDateTimeFormat(locale, 'dmy', { day: '2-digit', month: '2-digit', year: 'numeric' }).format(toDate(dateStr))
 }
 
 /**
@@ -157,7 +265,9 @@ export function formatDateTime(dateStr: string | null | undefined, locale = getL
     const minutes = String(d.getMinutes()).padStart(2, '0')
     return `${day}-${month}-${year} ${hours}:${minutes}`
   }
-  return new Intl.DateTimeFormat(locale, { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' }).format(d)
+  return getCachedDateTimeFormat(locale, 'dmyhm', {
+    day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
+  }).format(d)
 }
 
 /**
@@ -169,7 +279,7 @@ export function formatPercent(
   { fractionDigits = 1, signed = false }: { fractionDigits?: number; signed?: boolean } = {},
   locale = getLocale(),
 ): string {
-  return withDrawableSpaces(new Intl.NumberFormat(normalizeIntlLocale(locale), {
+  return withDrawableSpaces(getCachedNumberFormat(locale, `pct:${fractionDigits}:${signed ? 1 : 0}`, {
     style: 'percent',
     minimumFractionDigits: fractionDigits,
     maximumFractionDigits: fractionDigits,
@@ -179,7 +289,7 @@ export function formatPercent(
 
 /** A plain decimal at a fixed precision, with the locale's separator. */
 export function formatDecimal(value: number, fractionDigits: number, locale = getLocale()): string {
-  return withDrawableSpaces(new Intl.NumberFormat(normalizeIntlLocale(locale), {
+  return withDrawableSpaces(getCachedNumberFormat(locale, `dec:${fractionDigits}`, {
     minimumFractionDigits: fractionDigits,
     maximumFractionDigits: fractionDigits,
   }).format(value))
@@ -187,15 +297,15 @@ export function formatDecimal(value: number, fractionDigits: number, locale = ge
 
 /** A count or a quantity at Intl's default precision (up to three decimals), grouped by the locale. */
 export function formatNumber(value: number, locale = getLocale()): string {
-  return withDrawableSpaces(new Intl.NumberFormat(normalizeIntlLocale(locale)).format(value))
+  return withDrawableSpaces(getCachedNumberFormat(locale, 'num').format(value))
 }
 
 /** A holding quantity, up to eight decimals so a small crypto position such as 0.0001 does not show as 0. */
 export function formatQuantity(value: number, locale = getLocale()): string {
-  return withDrawableSpaces(new Intl.NumberFormat(normalizeIntlLocale(locale), { maximumFractionDigits: 8 }).format(value))
+  return withDrawableSpaces(getCachedNumberFormat(locale, 'qty:8', { maximumFractionDigits: 8 }).format(value))
 }
 
-function capitalizeFirstCharacter(value: string, locale = getLocale()): string {
+export function capitalizeFirst(value: string, locale = getLocale()): string {
   const [first = '', ...rest] = Array.from(value)
   return first.toLocaleUpperCase(normalizeIntlLocale(locale)) + rest.join('')
 }
@@ -203,7 +313,7 @@ function capitalizeFirstCharacter(value: string, locale = getLocale()): string {
 export function todayLabel(locale = getLocale(), date = new Date()): string {
   const safeLocale = normalizeIntlLocale(locale)
   const label = new Intl.DateTimeFormat(safeLocale, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }).format(date)
-  return capitalizeFirstCharacter(label, safeLocale)
+  return capitalizeFirst(label, safeLocale)
 }
 
 const graphemeSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
@@ -219,16 +329,20 @@ export function firstGraphemes(value: string, count: number): string {
   return parts.slice(0, count).join('')
 }
 
-/** First character of up to two words, else the first two characters (user-perceived, not UTF-16 units). Always uppercase. At most two characters. */
+const EDGE_PUNCT = /^[\p{P}|<>~=`^]+|[\p{P}|<>~=`^]+$/gu
+
+/** First character of up to two words (ignoring surrounding punctuation), else the first two characters (user-perceived, not UTF-16 units). Always uppercase. At most two characters. */
 export function deriveMonogram(label: string | null | undefined): string {
   const clean = (label ?? '').trim()
   if (!clean) return '•'
-  const words = clean.split(/\s+/).filter(Boolean)
-  const letters =
-    words.length >= 2
-      ? firstGraphemes(words[0]!.toUpperCase(), 1) + firstGraphemes(words[1]!.toUpperCase(), 1)
-      : firstGraphemes(clean.toUpperCase(), 2)
-  return letters
+  const rawWords = clean.split(/\s+/).filter(Boolean)
+  const strippedWords = rawWords
+    .map((word) => word.replace(EDGE_PUNCT, ''))
+    .filter(Boolean)
+  const words = strippedWords.length > 0 ? strippedWords : rawWords
+  return words.length >= 2
+    ? firstGraphemes(words[0]!.toUpperCase(), 1) + firstGraphemes(words[1]!.toUpperCase(), 1)
+    : firstGraphemes(words[0]!.toUpperCase(), 2)
 }
 
 export function formatLocalDate(
@@ -350,5 +464,19 @@ export function normalizeSearch(value: string): string {
 /** Day and short month ("12 nov."), for compact date columns. */
 export function formatShortDate(dateStr: string | null | undefined, locale = getLocale()): string {
   if (!dateStr) return '—'
-  return new Intl.DateTimeFormat(normalizeIntlLocale(locale), { day: 'numeric', month: 'short' }).format(toDate(dateStr))
+  return getCachedDateTimeFormat(locale, 'dm-short', { day: 'numeric', month: 'short' }).format(toDate(dateStr))
+}
+
+/**
+ * True when `value` parses as an absolute `http:` or `https:` URL. Guards external navigations
+ * (IdP end-session, bank/OAuth consent links) so a non-HTTP scheme such as `javascript:` or
+ * `data:` can never run in the page.
+ */
+export function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value)
+    return protocol === 'https:' || protocol === 'http:'
+  } catch {
+    return false
+  }
 }

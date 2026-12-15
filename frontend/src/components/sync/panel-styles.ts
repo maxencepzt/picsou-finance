@@ -32,6 +32,7 @@ export function connectionTone(status: string | null | undefined): 'ok' | 'idle'
       return 'warning'
     case 'FAILED':
     case 'ERROR':
+    case 'NO_ACCOUNTS':
       return 'error'
     default:
       return 'idle'

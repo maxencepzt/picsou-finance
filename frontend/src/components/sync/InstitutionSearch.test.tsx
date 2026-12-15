@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { InstitutionSearch } from './InstitutionSearch'
@@ -60,6 +60,7 @@ describe('InstitutionSearch', () => {
 
     expect(screen.getByRole('alert')).toHaveTextContent('sync.banks.notConfigured')
     expect(screen.queryByText('sync.banks.countriesLoadError')).not.toBeInTheDocument()
+    expect(screen.queryByText('sync.banks.restrictedModeNote')).not.toBeInTheDocument()
     const link = screen.getByRole('link', { name: 'sync.banks.configureEnableBanking' })
     // The fork's Administration is one page of sections: the link jumps to Enable Banking.
     expect(link).toHaveAttribute('href', '/admin#enable-banking')
@@ -109,6 +110,22 @@ describe('InstitutionSearch', () => {
     // Must not sit inside the narrow country select column.
     const countryColumn = screen.getByRole('combobox', { name: 'sync.banks.country' }).parentElement
     expect(countryColumn).not.toContainElement(errNode)
+    expect(screen.queryByText('sync.banks.restrictedModeNote')).not.toBeInTheDocument()
+  })
+
+  it('hides the restricted-mode note while the country list is still loading', () => {
+    mockedUseBankCountries.mockReturnValue({
+      data: undefined,
+      isError: false,
+      isSuccess: false,
+      error: null,
+    } as unknown as ReturnType<typeof useBankCountries>)
+    mockedUseSearchInstitutions.mockReturnValue(defaultSearchResult())
+
+    render(<InstitutionSearch layout="page" onConnect={vi.fn()} connecting={false} />)
+
+    expect(screen.queryByText('sync.banks.restrictedModeNote')).not.toBeInTheDocument()
+    expect(screen.queryByText('sync.banks.countriesLoadError')).not.toBeInTheDocument()
   })
 
   it('renders no countries error when the country list loads normally', () => {
@@ -124,5 +141,6 @@ describe('InstitutionSearch', () => {
 
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByText('sync.banks.countriesLoadError')).not.toBeInTheDocument()
+    expect(screen.getByText('sync.banks.restrictedModeNote')).toBeInTheDocument()
   })
 })

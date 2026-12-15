@@ -55,7 +55,7 @@ const propertySchema = z.object({
 type PropertyFormData = z.infer<typeof propertySchema>
 
 const selectControlClassName =
-  'flex h-10 w-full rounded-md border border-input bg-background text-foreground px-4 text-sm outline-none [color-scheme:light] dark:[color-scheme:dark]'
+  'flex h-10 w-full rounded-md border border-input bg-background text-foreground px-4 text-sm [color-scheme:light] dark:[color-scheme:dark]'
 
 const PROPERTY_KINDS = ['HOUSE', 'APARTMENT', 'BUILDING', 'LAND', 'PARKING', 'COMMERCIAL'] as const
 const CATEGORIES = ['PRIMARY_RESIDENCE', 'SECONDARY_RESIDENCE', 'RENTAL', 'LAND', 'OTHER'] as const
@@ -65,9 +65,10 @@ interface PropertyMetadataFormProps {
   accountId: number
   metadata?: RealEstateMetadata
   onSaved?: () => void
+  onCancel?: () => void
 }
 
-export function PropertyMetadataForm({ accountId, metadata, onSaved }: PropertyMetadataFormProps) {
+export function PropertyMetadataForm({ accountId, metadata, onSaved, onCancel }: PropertyMetadataFormProps) {
   const { t } = useTranslation()
   const update = useUpdateRealEstateMetadata()
 
@@ -159,7 +160,7 @@ export function PropertyMetadataForm({ accountId, metadata, onSaved }: PropertyM
           <textarea
             id="description"
             rows={2}
-            className="flex w-full rounded-md border border-input bg-input/20 px-4 py-2 text-sm outline-none dark:bg-input/30"
+            className="flex w-full rounded-md border border-input bg-input/20 px-4 py-2 text-sm dark:bg-input/30"
             {...register('description')}
           />
         </Field>
@@ -301,7 +302,12 @@ export function PropertyMetadataForm({ accountId, metadata, onSaved }: PropertyM
         </p>
       )}
 
-      <div className="flex justify-end">
+      <div className="flex justify-end gap-2">
+        {onCancel && (
+          <Button type="button" variant="outline" onClick={onCancel}>
+            {t('common.cancel')}
+          </Button>
+        )}
         <Button type="submit" disabled={update.isPending || formState.isSubmitting}>
           {update.isPending ? t('common.loading') : t('common.save')}
         </Button>

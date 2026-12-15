@@ -1,6 +1,6 @@
 # Feature: Ownership shares
 
-> Last updated: 2026-11-05
+> Last updated: 2026-11-30
 
 ## Context
 
@@ -39,6 +39,7 @@ GET /dashboard
 PUT /accounts/{id}/ownership
   └─> requireOwner            a co-owner cannot reallocate shares
        ├─ type is REAL_ESTATE, SCPI or LOAN?   else 422
+       ├─ non-admin adds a member not in the existing split (besides owner)?   403 (before any member lookup)
        ├─ sum <= 100?                    else 422
        ├─ owner present in the split?    else 422
        └─ delete-then-insert (JPQL delete: a derived one trips the unique key)
@@ -46,12 +47,12 @@ PUT /accounts/{id}/ownership
 
 ### Key files
 
-- `service/AccountAccessResolver.java` — visibility, shares, read/write guards, `weigh()`
-- `service/AccountOwnershipService.java` — validation and replace-the-whole-split writes
-- `model/AccountOwnership.java`, `repository/AccountOwnershipRepository.java`
-- `dto/OwnershipRequest.java`, `dto/OwnershipResponse.java`
-- Weighted consumers: `service/DashboardService.java`, `service/HistoryService.java`,
-  `service/FamilyViewService.java`, `service/GoalService.java`
+- `backend-rs/src/ledger/access.rs` — visibility, shares, read/write guards, `weigh()`
+- `backend-rs/src/accounts/ownership.rs` — validation and replace-the-whole-split writes
+- `backend-rs/src/ledger/model.rs`, `backend-rs/src/ledger/access.rs`
+- `backend-rs/src/accounts/ownership.rs`, `backend-rs/src/accounts/ownership.rs`
+- Weighted consumers: `backend-rs/src/accounts/dashboard.rs`, `backend-rs/src/accounts/meta.rs` (`loan_summary`),
+  `backend-rs/src/accounts/history.rs`, `backend-rs/src/family/view.rs`, `backend-rs/src/wealth/goals/`
 - `components/property/OwnershipEditor.tsx`
 - `pages/accounts/AccountDetailPage.tsx` — the loan account sheet carries the same editor next to the loan section (not inside it), so a mortgage split stays editable without debt details, for owners and co-owners (issues #354, #550)
 
@@ -104,7 +105,11 @@ PUT /accounts/{id}/ownership
 - **Removing a member frees their share rather than redistributing it.** Automatic
   redistribution would be a guess about a real-world event Picsou knows nothing about.
 - **`/family/members` is admin-only.** The ownership editor fetches the roster only for
-  admins — a non-admin owner edits the members already in the split.
+  admins — a non-admin owner edits the members already in the split. The backend
+  (`accounts::ownership::replace_ownership`) enforces the same rule: any `memberId` not already
+  in the account's split (other than the owner) is rejected with `403 Forbidden` before any
+  `family_member` lookup, preventing both member enumeration and unilateral co-ownership
+  attachment.
 - **`shareFor` is for a single account, `sharesFor` for a set — never `shareFor` in a loop.**
   `shareFor` issues one `findByAccountId` per call, so a loop turns into one round trip per
   account; `sharesFor` answers the whole set with one `IN` clause. It matters most where the

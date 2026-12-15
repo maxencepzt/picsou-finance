@@ -1,6 +1,6 @@
 # Feature: Actual Budget import
 
-> Last updated: 2026-11-03
+> Last updated: 2026-12-13
 
 ## Context
 
@@ -125,14 +125,14 @@ A budget is single-currency. When the file records no currency, the wizard asks 
 
 ### Key files
 
-- `backend/src/main/java/com/picsou/imports/actual/ActualBudgetFileParser.java` — signature
+- `backend-rs/src/transfer/actual/parser.rs` — signature
   check, bounded zip extraction, private temp directory and its cleanup.
-- `backend/src/main/java/com/picsou/imports/actual/ActualBudgetDatabaseReader.java` — read-only
+- `backend-rs/src/transfer/actual/parser.rs` — read-only
   SQLite access and Actual's visibility rules (tombstones, splits, transfers, merges).
-- `backend/src/main/java/com/picsou/imports/actual/ParsedActualBudget.java` — the parsed shape.
-- `backend/src/main/java/com/picsou/service/ActualBudgetImportService.java` — preview cache,
+- `ParsedActualBudget.java` — the parsed shape.
+- `backend-rs/src/transfer/actual/` — preview cache,
   mapping validation, dedup, persistence.
-- `backend/src/main/java/com/picsou/controller/ActualBudgetImportController.java` — endpoints,
+- `backend-rs/src/transfer/actual/mod.rs` — endpoints,
   member scope, `syncBuckets` throttle.
 - `frontend/src/features/actual/{api,hooks,types}.ts` and
   `frontend/src/pages/sync/ActualBudgetTab.tsx` — the wizard on the sync page: the shared drop zone
@@ -161,7 +161,7 @@ execute ─► validate mappings + sync plan ─► consume token ─► @Transa
 
 | Choice | Why | Rejected alternative |
 |--------|-----|----------------------|
-| `org.xerial:sqlite-jdbc` (Apache-2.0, version from the Spring Boot BOM) | The export is a SQLite file; the driver bundles native builds for glibc and musl (both Docker images) | Hand-parsing the SQLite file format |
+| `rusqlite` with bundled SQLite | The importer uses the same library as the database engine. SQLite 3.54.0 or later includes the WAL page size fix in [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). | Hand-parsing the SQLite file format |
 | Split children, not the parent | Children carry the categories, sum to the parent, and Actual's own balances use non-parent rows | Importing the parent (loses the category breakdown) |
 | Both transfer legs imported, both `TRANSFER` | Each leg is a real movement of its own account; the kind keeps it out of income and spending | Importing one leg (the other account's balance would be wrong) |
 | Starting balance as `TRANSFER` | Actual files it under an income category; counting it as income would inflate the first month | Keeping Actual's category |
@@ -197,7 +197,8 @@ execute ─► validate mappings + sync plan ─► consume token ─► @Transa
     file never held.
   - Rows are counted before a table is read. Stored rows (deleted ones included): 10 000
     accounts, category groups and categories; 50 000 payees, `payee_mapping` and
-    `category_mapping` rows; 300 000 transactions. A heavy decade-long budget holds tens of
+    `category_mapping` rows; 300 000 transactions; 10 000 `preferences` rows (read for the
+    budget's currency, plain table and stored columns like the others). A heavy decade-long budget holds tens of
     thousands of transactions, a few thousand payees and some hundred categories, so the caps
     leave an order of magnitude of headroom; the transaction cap leaves room for tombstones and
     split parents above the 200 000 live rows imported.

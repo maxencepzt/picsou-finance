@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -137,6 +137,7 @@ describe('AmundiTab', () => {
     expect(
       await screen.findByText('sync.amundi.errors.portfolioIncomplete'),
     ).toBeInTheDocument()
+    expect(apiPost).not.toHaveBeenCalled()
   })
 
   it('offers sync and disconnect once a session is active', async () => {

@@ -8,6 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Progress } from '@/components/ui/progress'
 import { useAccounts } from '@/features/accounts/hooks'
 import { useFamilyDashboard } from '@/features/family/hooks'
+import { useMoney } from '@/hooks/use-money'
 import { accountTypeLabelKey } from '@/lib/constants'
 import { logoKeyUrl, providerLogoUrl } from '@/lib/provider-logos'
 import { cn, deriveMonogram, formatPercent } from '@/lib/utils'
@@ -16,6 +17,7 @@ import type { AccountType } from '@/types/api'
 /** The household view: what members share, as one figure, a list of accounts and the goals they fund together. */
 export function FamilyDashboardPage() {
   const { t } = useTranslation()
+  const money = useMoney()
   const { data, isLoading, isError, refetch } = useFamilyDashboard()
   // The shared view carries no provider; the member's own accounts (same ids) lend theirs.
   const { data: ownAccounts = [] } = useAccounts()
@@ -80,7 +82,7 @@ export function FamilyDashboardPage() {
                       </span>
                       <span className="flex flex-col items-end">
                         <CurrencyDisplay value={account.balanceEur} className="text-sm font-semibold tabular-nums text-foreground" />
-                        {account.currency !== 'EUR' && (
+                        {account.currency !== money.currency && (
                           <CurrencyDisplay value={account.balance} currency={account.currency} className="text-xs tabular-nums text-muted-foreground" />
                         )}
                       </span>

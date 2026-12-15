@@ -1,5 +1,4 @@
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
 import { useTranslation } from 'react-i18next'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
@@ -7,24 +6,19 @@ import { Input } from '@/components/ui/input'
 import { NumericInput } from '@/components/shared/NumericInput'
 import { DateInput } from '@/components/shared/DateInput'
 import { Label } from '@/components/ui/label'
-import { localeFromLanguage, parseAmount } from '@/lib/utils'
+import { localeFromLanguage, parseAmount, toLocalIsoDate } from '@/lib/utils'
 import { formatCurrencyUnmasked } from '@/lib/money'
 import { extractErrorMessage } from '@/lib/errors'
 import { Loader2 } from 'lucide-react'
 import type { AccountType, TransactionRequest } from '@/types/api'
-import { accountsApi } from '@/features/accounts/api'
-import { budgetApi } from '@/features/budget/api'
-import { QUERY_STALE_TIMES } from '@/lib/constants'
-import { usePreciousMetals } from '@/features/accounts/hooks'
+import { INVESTMENT_ACCOUNT_TYPES } from '@/lib/constants'
+import { useHoldingsWithLivePrices, usePreciousMetals } from '@/features/accounts/hooks'
+import { useCategories } from '@/features/budget/hooks'
 
 const SELECT_CLS =
   'flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs outline-none focus:border-ring'
 
-const INVESTMENT_TYPES: AccountType[] = ['PEA', 'COMPTE_TITRES', 'CRYPTO', 'PRECIOUS_METALS', 'BROKERAGE']
-
 type InitialValues = TransactionRequest & { id?: number }
-
-const today = () => new Date().toISOString().split('T')[0]
 
 interface AddTransactionModalProps {
   open: boolean
@@ -73,27 +67,20 @@ interface TransactionFormProps {
 function TransactionForm({ onOpenChange, accountId, accountType, onSubmit, isLoading, initialValues }: TransactionFormProps) {
   const { t, i18n } = useTranslation()
   const locale = localeFromLanguage(i18n.resolvedLanguage ?? i18n.language)
-  const isInvestment = INVESTMENT_TYPES.includes(accountType)
-  const isPreciousMetals = accountType === 'PRECIOUS_METALS'
   const isInvestmentTx = initialValues?.txType === 'BUY' || initialValues?.txType === 'SELL'
+  // A line that is not a trade (deposit, withdrawal, dividend, fee) keeps the cash form when
+  // edited on an investment account: the buy/sell form would save it as a trade.
+  const isInvestment = INVESTMENT_ACCOUNT_TYPES.includes(accountType) && (!initialValues || isInvestmentTx)
+  const isPreciousMetals = accountType === 'PRECIOUS_METALS'
 
-  const { data: holdings } = useQuery({
-    queryKey: ['accounts', accountId, 'holdings'],
-    queryFn: () => accountsApi.holdings(accountId),
-    staleTime: QUERY_STALE_TIMES.accountDetail,
-    enabled: isInvestment && !!accountId,
-  })
+  const { data: holdings } = useHoldingsWithLivePrices(accountId, isInvestment && !!accountId)
 
   const { data: preciousMetals, isError: catalogueFailed, refetch: retryCatalogue } = usePreciousMetals(isPreciousMetals)
 
-  const { data: categories } = useQuery({
-    queryKey: ['categories'],
-    queryFn: budgetApi.listCategories,
-    staleTime: QUERY_STALE_TIMES.accountDetail,
-  })
+  const { data: categories } = useCategories()
 
   // Shared state — initialized from initialValues (edit) or sensible defaults (add)
-  const [date, setDate] = useState(() => (initialValues?.date ? String(initialValues.date) : today()))
+  const [date, setDate] = useState(() => (initialValues?.date ? String(initialValues.date) : toLocalIsoDate()))
   const [description, setDescription] = useState(() => (!isInvestmentTx ? (initialValues?.description ?? '') : ''))
   const [categoryId, setCategoryId] = useState<number | ''>(() => initialValues?.categoryId ?? '')
   const [error, setError] = useState<string | null>(null)
@@ -305,13 +292,16 @@ function TransactionForm({ onOpenChange, accountId, accountType, onSubmit, isLoa
             <NumericInput value={cashAmount} onChange={e => setCashAmount(e.target.value)} required />
           </div>
           <div className="space-y-1">
-            <Label>Catégorie <span className="text-muted-foreground text-xs">(optionnelle)</span></Label>
+            <Label>
+              {t('budget.recurring.category')}{' '}
+              <span className="text-muted-foreground text-xs">({t('common.optional')})</span>
+            </Label>
             <select
               value={categoryId}
               onChange={e => setCategoryId(e.target.value === '' ? '' : Number(e.target.value))}
               className={SELECT_CLS}
             >
-              <option value="">— Sans catégorie —</option>
+              <option value="">{t('budget.recurring.noCategory')}</option>
               {(categories ?? []).filter(c => !c.archived).map(c => (
                 <option key={c.id} value={c.id}>{c.name}</option>
               ))}

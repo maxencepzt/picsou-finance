@@ -1,0 +1,17 @@
+//! Integration tests of the accounts module.
+
+mod analysis;
+mod analysis_support;
+mod bank_value_over_quote;
+mod core;
+mod holdings;
+mod institution_logo;
+mod isin_history;
+mod positions;
+mod reads;
+mod realized_pnl;
+mod restore;
+mod security;
+mod support;
+mod take_over;
+mod tracked_fund;

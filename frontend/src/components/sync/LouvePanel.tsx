@@ -15,7 +15,7 @@ import {
   useSyncLouve,
 } from '@/features/sync/hooks'
 import { extractErrorMessage, getErrorCode } from '@/lib/errors'
-import { formatDateTime } from '@/lib/utils'
+import { formatDateTime, isHttpUrl } from '@/lib/utils'
 
 /** Where Louve sends the browser back; also the redirect URI the backend registers. */
 export const LOUVE_CALLBACK_PATH = '/sync/louve/callback'
@@ -133,7 +133,13 @@ export function LouvePanel({ onConnected }: LouvePanelProps = {}) {
   function handleConnect() {
     setError(null)
     start.mutate(undefined, {
-      onSuccess: ({ authorizeUrl }) => window.location.assign(authorizeUrl),
+      onSuccess: ({ authorizeUrl }) => {
+        if (!isHttpUrl(authorizeUrl)) {
+          setError(t('sync.louve.errors.connectFailed'))
+          return
+        }
+        window.location.assign(authorizeUrl)
+      },
       onError: (err: unknown) => setError(messageOf(err, 'sync.louve.errors.connectFailed')),
     })
   }

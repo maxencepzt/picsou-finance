@@ -1,6 +1,6 @@
 # Feature: Embedded MCP server + scoped access-keys
 
-> Last updated: 2026-11-03
+> Last updated: 2026-12-14
 
 ## Context
 
@@ -13,47 +13,38 @@ hard-bound to its owner's data and can only ever reach a small, curated, audited
 
 ## How it works
 
-The MCP server is **embedded in the Spring backend** (Spring AI MCP, HTTP+SSE by default, with
-opt-in Streamable HTTP). A bearer **access-key** (`psk_…`) provides a second authentication
-principal alongside the cookie.
+The MCP server is **embedded in the Rust backend** (`backend-rs/src/mcp/`) and serves **both**
+Streamable HTTP (`2025-11-25`, `POST /mcp`) and legacy HTTP+SSE (`2024-11-05`, `GET /mcp` +
+`POST /mcp/message`) simultaneously by default (`MCP_PROTOCOL=AUTO`). A bearer **access-key**
+(`psk_…`) provides a second authentication principal alongside the cookie.
 An app points an MCP client at `https://<host>/mcp` with `Authorization: Bearer psk_…`; the
-`@Tool` methods resolve the key owner's member and delegate to the existing, already
+tools resolve the key owner's member and delegate to the existing, already
 member-scoped services, so member isolation is automatic.
 
-### Use protocol 2025-11-25 with a hosted connector
+### Transport selection (`MCP_PROTOCOL`)
 
-Set `MCP_PROTOCOL=STREAMABLE` in the app's environment and recreate the app container; a plain
-`docker compose restart` keeps the old environment. With the production Compose stack, set it in
-`docker/.env` and run, from `docker/`:
+By default, `MCP_PROTOCOL=AUTO` runs both transports on the same `/mcp` URL:
 
-```bash
-docker compose up -d --force-recreate app
-```
+- **Streamable HTTP (`2025-11-25`)**: `POST /mcp`, `DELETE /mcp`, and `GET /mcp` with a valid
+  `Mcp-Session-Id` (sending `MCP-Protocol-Version` on `GET /mcp` also selects the Streamable
+  branch, which requires a valid `Mcp-Session-Id` to open the stream and returns `400` without
+  one). Used automatically by Claude Code, Codex CLI, Antigravity, Gemini CLI, hosted `claude.ai`,
+  and modern `mcp-remote`.
+- **Legacy SSE (`2024-11-05`)**: `GET /mcp` without `Mcp-Session-Id` / `MCP-Protocol-Version`
+  followed by `POST /mcp/message?sessionId=<id>`. Preserved for older SSE-only clients.
 
-Configure the connector URL as `https://<host>/mcp`. Streamable HTTP sends JSON-RPC requests to
-`POST /mcp` and supports protocol `2025-11-25` with the existing Spring AI 1.1.8 and Boot 3.5.16.
-Keep the OAuth discovery, registration, login, and consent configuration described in
-[Remote-MCP OAuth](./mcp-oauth-remote.md).
-
-The two transports are alternatives for the whole instance. In Streamable mode, `/mcp/message`
-is absent and SSE-only client configurations must change. For Claude Code, use an HTTP config:
-
-```json
-{"mcpServers":{"picsou":{"type":"http","url":"https://<host>/mcp","headers":{"Authorization":"Bearer <access-key>"}}}}
-```
-
-The Settings SSE snippet applies only to the default SSE mode. To roll back, set
-`MCP_PROTOCOL=SSE`, recreate the app container, and restore SSE client configurations.
-`MCP_KEEP_ALIVE_INTERVAL` defaults to `60s` for either mode. Both transports use the same
-authentication, scopes, curated tools, and member isolation.
-
-The legacy SSE provider advertises only `2024-11-05`, even though SDK 0.18.3 implements newer
-versions in its Streamable provider. An OAuth success alone does not prove tool discovery works.
-Check that `initialize` returns `2025-11-25`, then that `tools/list` contains `list_accounts`.
-The hosted claude.ai flow still requires a live public-instance check. See
-[the transport decision](../decisions/2026-10-31-opt-in-streamable-mcp.md) for source evidence.
+Operators who want to restrict the server to a single transport can set `MCP_PROTOCOL=STREAMABLE`
+or `MCP_PROTOCOL=SSE` and recreate the app container (`docker compose up -d --force-recreate app`).
+Unknown `MCP_PROTOCOL` values are rejected at startup.
+`MCP_KEEP_ALIVE_INTERVAL` defaults to `60s` for both transports. Both transports share the same
+authentication, scopes, curated tools, and member isolation. See
+[the dual-transport decision](../decisions/2026-12-02-mcp-auto-dual-transport.md).
 
 ### Security properties
+
+Both transports send `Cache-Control: no-cache, no-store` on event streams, including a
+single tool result sent as an SSE response to a POST. This keeps session identifiers and
+financial results out of HTTP caches. `X-Accel-Buffering: no` allows immediate delivery.
 
 Three security properties are guaranteed structurally (not by per-call checks):
 
@@ -68,31 +59,34 @@ Three security properties are guaranteed structurally (not by per-call checks):
 - **C — Keys never carry `ROLE_ADMIN`.** Authorities are scope strings only → `/api/admin/**` and
   any `isAdmin()`-gated logic stay unreachable.
 
+One plain REST route shares this surface: `POST /mcp/hooks/transactions`, which books a payment
+from an automation with a `transactions:write` key. See [Transaction hook](./transaction-hook.md).
+
 ### Key files
 
 **Backend — auth & data**
-- `backend/src/main/java/com/picsou/mcp/AccessKeyService.java` — issue / validate / list / revoke keys; SHA-256 hashing, throttled `last_used_at`.
-- `backend/src/main/java/com/picsou/mcp/AccessKeyUsageRecorder.java` — `REQUIRES_NEW` best-effort `last_used_at` writer (off the hot path).
-- `backend/src/main/java/com/picsou/mcp/Scopes.java` — the scope vocabulary (`domain:action`) and the `ALL` allowlist.
-- `backend/src/main/java/com/picsou/mcp/ScopeSetConverter.java` — `Set<String>` ↔ space-delimited column.
-- `backend/src/main/java/com/picsou/config/AccessKeyAuthentication.java` — the `Authentication` a key runs as (principal = owner `AppUser`; authorities = scopes).
-- `backend/src/main/java/com/picsou/config/AccessKeyAuthFilter.java` — validates the Bearer key for `/mcp/**` only; per-key Bucket4j throttle (429).
-- `backend/src/main/java/com/picsou/config/SecurityConfig.java` — registers the filter (4th, anchored to `UsernamePasswordAuthenticationFilter`) and `requestMatchers("/mcp/**").authenticated()`.
-- `backend/src/main/java/com/picsou/config/McpSecurityContextPropagationConfig.java` + `backend/src/main/java/com/picsou/config/SecurityContextThreadLocalAccessor.java` — carry the authenticated `SecurityContext` from the servlet thread to Spring AI's reactive tool-execution thread (see Gotchas: scope enforcement across the thread hop).
-- `backend/src/main/java/com/picsou/service/UserContext.java` — Property B guard at the top of `getMemberIdOverride()`.
-- `backend/src/main/java/com/picsou/model/AccessKey.java` + `backend/src/main/java/com/picsou/repository/AccessKeyRepository.java` + `backend/src/main/resources/db/migration/V37__access_keys.sql`.
+- `backend-rs/src/auth/access_key.rs` — issue / validate / list / revoke keys; SHA-256 hashing, throttled `last_used_at`.
+- `AccessKeyUsageRecorder.java` — `REQUIRES_NEW` best-effort `last_used_at` writer (off the hot path).
+- `backend-rs/src/identity/scopes.rs` — the scope vocabulary (`domain:action`) and the `ALL` allowlist.
+- `ScopeSetConverter.java` — `Set<String>` ↔ space-delimited column.
+- `AccessKeyAuthentication.java` — the `Authentication` a key runs as (principal = owner `AppUser`; authorities = scopes).
+- `AccessKeyAuthFilter.java` — validates the Bearer key for `/mcp/**` only; per-key Bucket4j throttle (429).
+- `SecurityConfig.java` — registers the filter (4th, anchored to `UsernamePasswordAuthenticationFilter`) and `requestMatchers("/mcp/**").authenticated()`.
+- `McpSecurityContextPropagationConfig.java` + `SecurityContextThreadLocalAccessor.java` — carry the authenticated `SecurityContext` from the servlet thread to Spring AI's reactive tool-execution thread (see Gotchas: scope enforcement across the thread hop).
+- `UserContext.java` — Property B guard at the top of `getMemberIdOverride()`.
+- `AccessKey.java` + `AccessKeyRepository.java` + `backend-rs/migrations/V37__access_keys.sql`.
 
 **Backend — MCP surface**
-- `backend/src/main/java/com/picsou/config/McpToolConfig.java` — the single `ToolCallbackProvider` bean; the one place tools are wired.
-- `backend/src/main/java/com/picsou/mcp/tools/{Account,Transaction,Goal,Insight,Sync,Analysis,Budget,OAuth2,AiCategorization,PeerLoan}Tools.java` — the `@Tool` methods, each gated by `@RequiresScope`.
-- `backend/src/main/java/com/picsou/mcp/RequiresScope.java` + `backend/src/main/java/com/picsou/mcp/ScopeEnforcementAspect.java` + `backend/src/main/java/com/picsou/exception/MissingScopeException.java` — scope enforcement (AOP) and its clean error.
-- `backend/src/main/java/com/picsou/controller/AccessKeyController.java` + `dto/AccessKey{CreateRequest,Response,CreatedResponse}.java` — self-service management REST API under `/api/access-keys`.
-- `backend/src/main/java/com/picsou/config/RateLimitConfig.java` — `mcpKeyBuckets`, `accessKeyCreateBuckets`, and the bucket factories.
-- `backend/src/main/resources/application.yml` — `spring.ai.mcp.server.*` (`MCP_PROTOCOL`, default `SSE`; `STREAMABLE` at `/mcp`; `SYNC`; keep-alive (`MCP_KEEP_ALIVE_INTERVAL`, 60 s); `MCP_ENABLED` gate; instructions string).
+- `McpToolConfig.java` — the single `ToolCallbackProvider` bean; the one place tools are wired.
+- `backend-rs/src/mcp/tools/` (`accounts.rs`, `transactions.rs`, `goals.rs`, `insights.rs`, `sync.rs`, `analysis.rs`, `budget.rs`, `oauth2.rs`, `ai.rs`, `peer_loans.rs`) — the tools, each gated by a scope.
+- `RequiresScope.java` + `ScopeEnforcementAspect.java` + `MissingScopeException.java` — scope enforcement (AOP) and its clean error.
+- `backend-rs/src/identity/access_keys.rs` + `dto/AccessKey{CreateRequest,Response,CreatedResponse}.java` — self-service management REST API under `/api/access-keys`.
+- `backend-rs/src/http/rate_limit.rs` — `mcpKeyBuckets`, `accessKeyCreateBuckets`, and the bucket factories.
+- `backend-rs/src/config.rs` — the MCP settings (`MCP_PROTOCOL`, default `AUTO` serving both Streamable HTTP and legacy SSE; explicit `STREAMABLE` or `SSE` lock to one transport; `MCP_KEEP_ALIVE_INTERVAL`, 60 s; `MCP_ENABLED` gate).
 
 **Frontend**
-- `frontend/src/features/accessKeys/{api,hooks,scopes,status}.ts` — TanStack Query layer + scope/status helpers.
-- `frontend/src/pages/settings/sections/AccessKeysSection.tsx` — the Settings UI (list, create dialog, one-time secret reveal, connect-your-client block, revoke), shown with `ConnectedAppsSection.tsx` in the "Clés d'accès & MCP" section (`/settings?section=mcp`).
+- `frontend/src/features/accessKeys/{api,hooks,scopes,snippets,status}.ts` — TanStack Query layer + scope/status/snippet helpers.
+- `frontend/src/pages/settings/sections/AccessKeysSection.tsx` + `McpQuickConnect.tsx` — the Settings UI (list, create dialog, one-time secret reveal, multi-client quick-connect block, revoke), shown with `ConnectedAppsSection.tsx` in the "Clés d'accès & MCP" section (`/settings?section=mcp`).
 - `i18n/locales/{en,fr}.json` — the `accessKeys.*` namespace.
 
 **Deployment — reverse proxy** (the public `https://<host>/mcp` path; see Gotchas)
@@ -107,10 +101,19 @@ title and action buttons remain visible.
 The section is three flat cards: "Clés d'accès" (the key rows, with "Nouvelle clé" in the card
 header; each row shows name, a status dot and word — active, expired, revoked — the key prefix,
 its scopes and last-use / expiry, with Revoke on the right, dropping under the text on a phone),
-"Connecter votre client MCP" (the endpoint and the Claude Desktop snippet on raised `bg-muted`
+"Connecter votre client MCP" (the endpoint and the client snippet on raised `bg-muted`
 blocks, each with a compact Copy button; the snippet scrolls sideways on a phone) and
 "Applications connectées" (the OAuth clients, same row layout). In the create dialog each scope
 card stacks its label, description and scope code under the check box.
+
+The "Connect your MCP client" block shows the MCP endpoint with a copy button and a client
+selector (`McpQuickConnect.tsx`, command builders in `features/accessKeys/snippets.ts`) with
+one-command Streamable HTTP setups for **Claude Code**, **Codex**, **Antigravity**, and
+**Gemini CLI** alongside the existing **Claude Desktop (`mcp-remote`)** JSON block. Immediately
+after creating a key, the one-time secret dialog renders the same selector with the newly issued
+secret pre-filled for inline clients (while Codex keeps its `PICSOU_API_KEY` env-var reference and
+guides the user to copy the key into their shell profile) and clears the secret from component state
+on close.
 
 ### Flow
 
@@ -177,6 +180,25 @@ by `delete_account`.
 | `goals:write` | `create_goal`, `update_goal`, `delete_goal`, `set_goal_month_contribution` |
 | `sync:trigger` | `trigger_full_sync`, `trigger_bank_sync`, `trigger_broker_sync`, `trigger_crypto_exchange_sync`, `trigger_crypto_wallet_sync` |
 
+`get_profit_and_loss` takes an optional `accountIds` list. Omitted or empty, it covers the key
+owner's accounts that hold positions, as the dashboard's P&L does, so cash accounts no longer turn
+`total` into the net worth. When no account holds a position, `total`, `invested` and `pnl` are all
+`0`. An explicit `accountIds` list is used as given. An insurer contract (PER, assurance vie) whose
+cost basis is unknown is left out of `invested` and `pnl` and listed in `excludedAccountIds`, so the
+other accounts keep their P&L. With nothing else to measure, `invested` and `pnl` are absent.
+
+`upsert_holding` creates or updates one line of an account by ticker. Its optional
+`averageBuyIn` is the per-unit cost basis in EUR that the P&L is computed from, the value the
+holdings form sends to `PUT /api/accounts/{id}/holdings/{ticker}`. Omitted, an existing line keeps
+its stored cost basis and a new line starts at `currentPriceEur`. A negative value, or one whose
+product with the quantity is out of bounds, is rejected before anything is written. When it is
+given on an existing line, the broker's value and P&L are invalidated as the form edit does
+(`invalidate_provider_valuation`), so the P&L is recomputed from the new cost basis.
+An explicit `null` or a missing key keeps the stored cost basis, so the tool cannot clear it, as
+the form cannot. A blank string, or a quantity, price or cost basis of 10^12 or more (the
+`NUMERIC(20, 8)` columns), is rejected before anything is written. On an account a connector
+syncs, the next sync rewrites its lines, cost basis included.
+
 `set_scpi_position` is to a SCPI account what `upsert_holding` is to a brokerage account: it
 records the share count and the prices of the one fund the account holds. It calls
 `ScpiPositionService.save`, the method behind `PUT /api/accounts/{id}/scpi`, so the balance
@@ -223,7 +245,7 @@ sessions/credentials as the documented side effect of deleting a connection's la
 | MCP server **embedded** in the backend | Tools call existing member-scoped services in-process; one deployable; smallest new attack surface | Standalone MCP sidecar proxying the REST API (extra hop, duplicated auth, more to secure) |
 | **Access-key** principal, separate from the JWT cookie | A distinct `Authentication` type is the seam for Properties B/C; keys are revocable and scope-limited without touching the login | Reuse cookie/JWT for MCP (no scoping, full surface, no per-app revoke) |
 | **SHA-256 + constant-time compare** for key hashes | The secret is high-entropy (~190 bits), so a fast hash is safe; enables O(1) prefix lookup then `MessageDigest.isEqual` | bcrypt (needed for low-entropy passwords; here it only adds latency to the hot auth path) |
-| **HTTP+SSE by default**, opt-in Streamable HTTP (`MCP_PROTOCOL=STREAMABLE`) | Preserve existing SSE clients while allowing hosted connectors to negotiate `2025-11-25` at `/mcp` | Changing every installation's transport at once; maintaining a custom protocol implementation |
+| **Dual-transport `AUTO` default** (`MCP_PROTOCOL=AUTO`) | Serves Streamable HTTP (`2025-11-25`) and legacy SSE (`2024-11-05`) on `/mcp` simultaneously so modern CLIs and hosted connectors work out of the box without breaking SSE-only clients | Single-transport default (breaks either modern Streamable HTTP clients or legacy SSE clients) |
 | **Server keep-alive** on the SSE stream (`keep-alive-interval: 60s`) | The SDK pings every open session, so an idle stream is never silent long enough for a client to drop it | No keep-alive (Bun's fetch drops the stream after ~6 min, the Python client after 300 s, and the next call times out) |
 | **Reactor automatic context propagation** to carry the security context to the tool thread | Spring AI runs tools off the servlet thread; this restores the `SecurityContext` there so the existing thread-local check works unchanged | `MODE_INHERITABLETHREADLOCAL` (misses pooled scheduler threads) · making the aspect read auth some other way (leaks the thread concern into every tool) |
 | **Curated** write surface (record maintenance, manual account creation, resync, and account deletion with idle-connection cleanup) | No credential submission/retrieval or new authentication flow; deleting the last synced account can remove its stored session/credentials | Expose the full REST surface as tools (uncontrolled blast radius) |
@@ -231,6 +253,11 @@ sessions/credentials as the documented side effect of deleting a connection's la
 | Per-key + per-member **in-memory Bucket4j** throttles | Single-instance self-host; matches the existing `RateLimitConfig` pattern | Distributed rate store (unwarranted for a self-hosted single instance) |
 
 ## Gotchas / Pitfalls
+
+- **Limits of the Rust server.** One user keeps at most 16 legacy SSE sessions: a 17th evicts
+  the oldest. Each session buffers at most 64 outbound messages; a client that stops reading is
+  evicted and its next message answers `503`. Each `tools/call` has 30 s, as the Java request
+  timeout gave it; past that the call returns a tool result with `isError: true`.
 
 - **Streamable responses need authentication on async dispatch.** `AccessKeyAuthFilter` saves
   the access-key or MCP-JWT principal in `RequestAttributeSecurityContextRepository`, which the
@@ -267,6 +294,19 @@ sessions/credentials as the documented side effect of deleting a connection's la
   daily budget. The store is in-memory, like the other limiters, so a restart
   clears it — it stops an agent loop, it is not a durable PSD2 counter. Trade Republic has no
   last-sync column, so its status line says `lastSync=none`.
+- **Sofidy participates in full and broker sync.** It only reads positions with an active
+  session. The status tool lists typed bank connectors in member sync order.
+- **Status reflects the last recorded result.** `get_sync_status` does not decrypt
+  sessions or ask a bank whether they are valid. It can still show `CONNECTED`
+  until a sync detects and records an expired Sofidy session or an unreadable
+  BNP or La Banque Postale session. It then reports `NEEDS_REAUTH`.
+- **Full sync includes Caisse d'Épargne, Banque Populaire and DEGIRO.** It
+  uses the same active sessions as the daily job. The bank and broker tools
+  keep their existing source lists. Check `get_sync_status` after a queued import.
+- **A queued import can still be recovering.** Full and broker sync use the
+  [shared retry policy](bank-sync.md#recovering-a-snapshot-after-a-brief-outage).
+  An eligible read can run a second time within the same job. Check
+  `get_sync_status` for the outcome.
 - **American Express participates in the same pipeline.** Its existing scheduled refresh and
   broker-tool refresh are preserved through `MemberSyncService`, immediately after Fortuneo and
   before IBKR. Full sync includes it once; `get_sync_status` exposes its queue/failure state and
@@ -316,9 +356,11 @@ sessions/credentials as the documented side effect of deleting a connection's la
   `ToolCallbackConverterAutoConfiguration` already defines a bean named `syncTools` (the SYNC server's tool-spec
   list). A `@Component` defaulting to `syncTools` collides with it and aborts the context
   (bean-definition overriding is disabled). The other tool components use unreserved default names.
-- **Transport selection requires recreating the app container.** SSE uses `GET /mcp` and `POST /mcp/message`.
-  Streamable HTTP uses `POST`, `GET`, and `DELETE /mcp`. Switching modes requires updating SSE-only
-  clients. Both stay under `/mcp/**` so Property A's prefix check covers them.
+- **Transport mode changes require recreating the app container.** `MCP_PROTOCOL=AUTO` (default)
+  serves both transports on `/mcp`: Streamable HTTP (`POST`, `DELETE`, and `GET` with
+  `Mcp-Session-Id` or `MCP-Protocol-Version`) and legacy SSE (`GET /mcp` without those headers +
+  `POST /mcp/message`). Explicit `STREAMABLE` or `SSE` restricts the instance to one transport. Both
+  stay under `/mcp/**` so Property A's prefix check covers them.
 - **`/mcp` must stay a backend path.** Spring serves `index.html` for unmatched paths, except the
   prefixes in `SpaPaths.isBackend`. Dropping `/mcp` from that list would give clients
   `index.html` (HTTP 200 HTML) instead of the MCP transport. Tomcat streams `/mcp` itself; an
@@ -391,6 +433,8 @@ Backend (H2, `make test-backend`):
 Frontend (`make test-frontend`):
 - `frontend/src/features/accessKeys/scopes.test.ts` — scope grouping, i18n-key mapping, a **vocabulary guard** asserting the frontend list equals backend `Scopes.ALL`, and a label guard so no scope reaches the consent screen as a raw key.
 - `frontend/src/features/accessKeys/status.test.ts` — `keyStatus` (revoked > expired > active, boundary at "now").
+- `frontend/src/features/accessKeys/snippets.test.ts` — one-command CLI snippets, flag ordering, IPv6 shell quoting, and Claude Desktop JSON preservation.
+- `frontend/src/pages/settings/sections/AccessKeysSection.test.tsx` — accessible client tabs, Codex env-var guidance, and one-time secret reveal/clear lifecycle.
 
 **Not covered by unit tests** (they run on a single thread, so they can't reproduce it): the
 cross-thread `SecurityContext` propagation. `SyncToolsSseTest` covers that hop for
@@ -399,5 +443,5 @@ verified by driving the same exchange against the public origin.
 
 ## Links
 
-- ADR: [Access-key auth + embedded MCP server](../decisions/2026-06-05-access-key-auth-and-embedded-mcp.md)
+- ADR: [Access-key auth + embedded MCP server](../decisions/2026-06-05-access-key-auth-and-embedded-mcp.md), [Dual-transport MCP (`AUTO`) by default](../decisions/2026-12-02-mcp-auto-dual-transport.md), [Transaction hook under `/mcp`](../decisions/2026-12-03-transaction-hook-under-mcp.md)
 - Related: [Multi-account family system](./multi-account-family.md), [2FA (TOTP) and Remember Me](./mfa-and-remember-me.md), [CORS & cookie security](./security-cors-cookies.md)

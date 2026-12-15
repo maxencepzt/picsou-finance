@@ -26,6 +26,7 @@ import {
   useDeleteBudget,
   useUpdateBudget,
 } from '@/features/budget/hooks'
+import { formatApiError } from '@/lib/errors'
 import { cn, formatPercent, parseAmount } from '@/lib/utils'
 import { useMoney } from '@/hooks/use-money'
 import type { Budget } from '@/types/api'
@@ -58,10 +59,13 @@ function EnvelopeForm({
     .filter((c) => editing != null ? c.id === editing.categoryId : !budgetedIds.has(c.id))
 
   const pending = createBudget.isPending || updateBudget.isPending
+  const parsedLimit = parseAmount(limit)
+  const limitValid = limit.trim() !== '' && Number.isFinite(parsedLimit) && parsedLimit > 0
+  const mutationError = editing ? updateBudget.error : createBudget.error
 
   function submit() {
-    if (categoryId === '' || limit.trim() === '') return
-    const payload = { categoryId: Number(categoryId), monthlyLimit: parseAmount(limit) }
+    if (categoryId === '' || !limitValid) return
+    const payload = { categoryId: Number(categoryId), monthlyLimit: parsedLimit }
     const onDone = { onSuccess: () => onOpenChange(false) }
     if (editing) updateBudget.mutate({ id: editing.id, data: payload }, onDone)
     else createBudget.mutate(payload, onDone)
@@ -96,12 +100,17 @@ function EnvelopeForm({
             <NumericInput id="env-limit" value={limit}
               onChange={(e) => setLimit(e.target.value)} placeholder="400" />
           </div>
+          {mutationError && (
+            <p role="alert" className="text-sm text-destructive">
+              {formatApiError(mutationError, t, 'common.error')}
+            </p>
+          )}
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => onOpenChange(false)} disabled={pending}>
             {t('common.cancel')}
           </Button>
-          <Button onClick={submit} disabled={pending || categoryId === '' || limit.trim() === ''}>
+          <Button onClick={submit} disabled={pending || categoryId === '' || !limitValid}>
             {pending ? t('common.loading') : t('common.save')}
           </Button>
         </DialogFooter>
@@ -181,6 +190,7 @@ export function EnvelopesTab() {
   const [formOpen, setFormOpen] = useState(false)
   const [editing, setEditing] = useState<Budget | null>(null)
   const [deleting, setDeleting] = useState<Budget | null>(null)
+  const [deleteError, setDeleteError] = useState<string | null>(null)
   // Remount the form on each open/target change so its local state re-initialises.
   const [formKey, setFormKey] = useState(0)
 
@@ -198,6 +208,16 @@ export function EnvelopesTab() {
   const totalSpent = (budgets ?? []).reduce((sum, b) => sum + b.spent, 0)
   const totalLimit = (budgets ?? []).reduce((sum, b) => sum + b.monthlyLimit, 0)
   const overCount = (budgets ?? []).filter((b) => b.overBudget).length
+  async function handleConfirmDelete() {
+    if (!deleting) return
+    setDeleteError(null)
+    try {
+      await deleteBudget.mutateAsync(deleting.id)
+      setDeleting(null)
+    } catch (err) {
+      setDeleteError(formatApiError(err, t))
+    }
+  }
 
   return (
     <div className="space-y-4">
@@ -254,13 +274,18 @@ export function EnvelopesTab() {
 
       <ConfirmDialog
         open={deleting != null}
-        onOpenChange={(o) => !o && setDeleting(null)}
+        onOpenChange={(o) => {
+          if (!o && !deleteBudget.isPending) {
+            setDeleting(null)
+            setDeleteError(null)
+          }
+        }}
         title={t('budget.envelope.deleteTitle')}
         description={t('budget.envelope.deleteDescription', { name: deleting?.categoryName ?? '' })}
+        variant="destructive"
         loading={deleteBudget.isPending}
-        onConfirm={() => {
-          if (deleting) deleteBudget.mutate(deleting.id, { onSuccess: () => setDeleting(null) })
-        }}
+        error={deleteError ?? undefined}
+        onConfirm={() => void handleConfirmDelete()}
       />
     </div>
   )

@@ -17,12 +17,14 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Callable
 from typing import Any, Protocol
 from urllib.parse import parse_qs, urljoin, urlparse, urlsplit
 
 import httpx
 from fastapi import HTTPException
 from picsou_sidecar import PendingStore
+from picsou_sidecar.renewal import renewal_or_raise
 from playwright.async_api import async_playwright
 
 import parsers
@@ -68,6 +70,27 @@ MAX_REDIRECTS = 5
 # 403 and redirects to `transverse…/message.html`.
 IDENTIF = "/voscomptes/canalXHTML/identif.ea"
 LOGIN_FORM = "/wsost/OstBrokerWeb/loginform"
+# Since 2026-11 `identif.ea` lands on the `digital-authentification` Angular
+# app. It checks the password over XHR and renders the strong-authentication
+# screens in place, so the URL stays on `/connexion` until an error page
+# (`/message/<code>`) or the final redirect through `/auth/routing/...`.
+SPA_MESSAGE_PATH = "/auth/digital-authentification/message/"
+SPA_ROUTING_PATH = "/auth/routing/"
+# "Pour plus de sécurité": the old AuthentInfoAF notice, now a component. Its
+# Continuer button shows the approval screen, which creates the transaction
+# that sends the mobile notification.
+SPA_AF_NOTICE = "hj9-authentification-forte-information"
+SPA_AF_APPROVAL = "hj9-authentification-terminal-confiance"
+# SMS code, Certicode Plus and keypad re-entry: no flow implemented for them.
+SPA_AF_UNSUPPORTED = (
+    "hj9-authentification-numero-securise",
+    "hj9-authentification-certicode-plus",
+    "hj9-authentification-cvd",
+)
+# The bank's message code for a refused identifier or password, on both the
+# old `message.html?param=` page and the app's `/message/<code>` route.
+INVALID_CREDENTIALS_CODE = "0x132120c8"
+LOGGED_IN_MARKERS = ("Se déconnecter", "Mon profil")
 AUTH = "/wsost/OstBrokerWeb/auth"
 SYNTHESE_CCP = "/voscomptes/canalXHTML/comptesCommun/synthese_ccp/afficheSyntheseCCP-synthese_ccp.ea"
 SYNTHESE_EP = "/voscomptes/canalXHTML/comptesCommun/synthese_ep/afficheSyntheseEP-synthese_ep.ea"
@@ -83,6 +106,10 @@ REQUEST_TIMEOUT_SECONDS = 30.0
 # The bank's own approval page polls every 3 s and says the user has "a few minutes".
 POLL_INTERVAL_SECONDS = 3.0
 APPROVAL_TIMEOUT_SECONDS = 150.0
+APPROVAL_POLL_SECONDS = 2.0
+# The login app checks the password over XHR, then renders its next screen.
+SUBMIT_WAIT_SECONDS = 15.0
+APPROVAL_SCREEN_WAIT_SECONDS = 30.0
 PENDING_TTL_SECONDS = 300
 MAX_PENDING = 8
 # Unknown, and the bank may rotate it. A conservative value: the cookies are
@@ -662,9 +689,11 @@ class HttpxBankClient:
         try:
             self._restore(client, session_state)
             response = await client.get(SYNTHESE_CCP, follow_redirects=False)
-            if response.status_code in (301, 302, 303, 307, 308):
+            if response.status_code in (301, 302, 303, 307, 308, 401):
                 raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
-            if response.status_code != 200 or "formAccesCompte" in response.text:
+            if response.status_code != 200:
+                raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
+            if "formAccesCompte" in response.text:
                 raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
             return CHECK_EXPIRES_IN_SECONDS
         except HTTPException:
@@ -676,39 +705,69 @@ class HttpxBankClient:
 
     async def accounts(self, session_state: str) -> dict[str, Any]:
         client = self._new_client()
+        replacement = None
         try:
-            self._restore(client, session_state)
+            cookies = self._restore(client, session_state)
+            initial = [cookie.copy() for cookie in cookies]
+
+            def confirmed(response: httpx.Response) -> None:
+                nonlocal replacement
+                # Only this parsed page and its own bank redirects are trusted.
+                # The client jar may also include cookies from failed requests.
+                values = {
+                    (c.name, c.domain, c.path): c.value
+                    for hop in (*response.history, response)
+                    for c in hop.cookies.jar
+                    if c.value and c.value.strip() and not c.is_expired()
+                }
+                if not values:
+                    return
+                for cookie in cookies:
+                    domain = cookie.get("domain", "")
+                    if domain != "labanquepostale.fr" and not domain.endswith(".labanquepostale.fr"):
+                        continue
+                    key = (cookie["name"], domain, cookie.get("path", "/"))
+                    if key in values:
+                        cookie["value"] = values[key]
+                replacement = None
+                if cookies != initial:
+                    encoded = json.dumps({"cookies": cookies}, separators=(",", ":"))
+                    if len(encoded) <= 200_000:
+                        replacement = encoded
+
             try:
-                return await self._read_accounts(client)
-            except HTTPException as exc:
-                if exc.status_code != 502 or exc.detail != "UPSTREAM_UNAVAILABLE":
+                result = await self._read_accounts(client, confirmed)
+            except (HTTPException, httpx.HTTPError) as exc:
+                if isinstance(exc, HTTPException) and (
+                    exc.status_code != 502 or exc.detail != "UPSTREAM_UNAVAILABLE"
+                ):
                     raise
-                # A read is idempotent: one transient bank page must not fail the whole
-                # sync and force another interactive login. The retry reuses the same
-                # cookie jar, so a cookie rotated by the first attempt is kept.
+                # HTTPX already applied Set-Cookie from the failing response.
+                # Retry once from the last verified jar, without a new login.
                 log.warning("La Banque Postale accounts read hit a transient failure, retrying once")
                 await asyncio.sleep(1)
-                return await self._read_accounts(client)
-            except httpx.HTTPError:
-                # A transport error (reset, timeout) is just as transient and must not
-                # fail the whole sync either.
-                log.warning("La Banque Postale accounts read hit a transient transport failure, retrying once")
-                await asyncio.sleep(1)
-                return await self._read_accounts(client)
+                client.cookies.clear()
+                self._restore(client, replacement or session_state)
+                result = await self._read_accounts(client, confirmed)
+            if replacement:
+                result["sessionState"] = replacement
+            return result
         except parsers.FormatError as exc:
-            raise HTTPException(status_code=502, detail=exc.code) from None
-        except HTTPException:
-            raise
+            return renewal_or_raise(replacement, HTTPException(502, exc.code)).model_dump()
+        except HTTPException as exc:
+            return renewal_or_raise(replacement, exc).model_dump()
         except httpx.HTTPError:
-            raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from None
+            return renewal_or_raise(replacement, HTTPException(502, "UPSTREAM_UNAVAILABLE")).model_dump()
         finally:
             await client.aclose()
 
-    async def _read_accounts(self, client: httpx.AsyncClient) -> dict[str, Any]:
+    async def _read_accounts(
+        self, client: httpx.AsyncClient, confirmed: Callable[[httpx.Response], None]
+    ) -> dict[str, Any]:
         accounts: list[dict[str, Any]] = []
         for path in (SYNTHESE_CCP, SYNTHESE_EP):
             response = await client.get(path, follow_redirects=False)
-            if response.status_code in (301, 302, 303, 307, 308):
+            if response.status_code in (301, 302, 303, 307, 308, 401):
                 raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
             if response.status_code != 200:
                 log.warning(
@@ -720,6 +779,7 @@ class HttpxBankClient:
             if "formAccesCompte" in response.text:
                 raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
             accounts.extend(parsers.parse_account_cards(response.text))
+            confirmed(response)
 
         if not accounts:
             raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
@@ -734,15 +794,17 @@ class HttpxBankClient:
             if response.status_code == 404 and path == RELEVE_CNE:
                 # The savings statement also exists behind its frame page.
                 response = await client.get(FRAME_CNE, params=params, follow_redirects=True)
-            if response.status_code != 200 or "formAccesCompte" in response.text:
+            if response.status_code == 401 or (response.status_code == 200 and "formAccesCompte" in response.text):
+                raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
+            if response.status_code != 200:
                 log.warning(
-                    "La Banque Postale statement read failed path=%s status=%s login_page=%s",
+                    "La Banque Postale statement read failed path=%s status=%s",
                     path,
                     response.status_code,
-                    "formAccesCompte" in response.text,
                 )
                 raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
             account["transactions"] = parsers.parse_transactions(response.text)
+            confirmed(response)
 
         return {
             "accounts": [self._normalized(account) for account in accounts],
@@ -794,7 +856,7 @@ class HttpxBankClient:
         return json.dumps({"cookies": cookies}, separators=(",", ":"))
 
     @staticmethod
-    def _restore(client: httpx.AsyncClient, raw: str) -> None:
+    def _restore(client: httpx.AsyncClient, raw: str) -> list[dict[str, Any]]:
         try:
             payload = json.loads(raw)
         except (TypeError, ValueError) as exc:
@@ -811,6 +873,7 @@ class HttpxBankClient:
                 domain=cookie.get("domain", ""),
                 path=cookie.get("path", "/"),
             )
+        return cookies
 
     @staticmethod
     def _normalized(account: dict[str, Any]) -> dict[str, Any]:
@@ -942,12 +1005,37 @@ class BrowserBankClient(HttpxBankClient):
                 await buttons.nth(position).click()
 
             step = "submit"
+            form_url = page.url
             await page.click("#btnConfirmer")
 
             # The page waits 500 ms then submits. Poll the driver-side URL: a
             # navigation destroys the JS context, so wait_for_function can hang.
+            # The digital-authentification app keeps the URL and renders its
+            # strong-authentication screens in place instead.
             step = "navigation"
-            url = await self._wait_for_url_change(page, page.url, 15)
+            screen, url = await self._wait_for_submit(
+                page, form_url, SUBMIT_WAIT_SECONDS, (SPA_AF_NOTICE, SPA_AF_APPROVAL, *SPA_AF_UNSUPPORTED)
+            )
+            if screen is None and urlsplit(url).path.startswith(SPA_ROUTING_PATH):
+                # A recognized device passes through the session route on its
+                # way to the client area: classify where it lands.
+                _, url = await self._wait_for_submit(page, url, SUBMIT_WAIT_SECONDS, ())
+            approval_started = False
+            if screen == SPA_AF_NOTICE:
+                step = "authent-info"
+                await page.click(f"{SPA_AF_NOTICE} button")
+                approval_started = True
+                screen, url = await self._wait_for_submit(
+                    page, url, APPROVAL_SCREEN_WAIT_SECONDS, (SPA_AF_APPROVAL, *SPA_AF_UNSUPPORTED)
+                )
+            if screen == SPA_AF_APPROVAL:
+                await self.pending.repark(process_id, state, "TOO_MANY_PENDING")
+                log.info("La Banque Postale browser login awaits mobile approval")
+                return
+            if screen is not None:
+                log.warning("La Banque Postale unsupported strong authentication screen=%s", screen)
+                self._log_failure_page("unsupported-authentication")
+                raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
 
             # A non-trusted device first gets the AuthentInfoAF notice ("Vous
             # allez devoir vous authentifier de façon renforcée"). Its Continuer
@@ -959,7 +1047,7 @@ class BrowserBankClient(HttpxBankClient):
                 if param != "AuthentInfoAF":
                     log.warning("La Banque Postale login refused param=%s", param)
                     self._log_failure_page("login-refused")
-                    if param == "0x132120c8":
+                    if param == INVALID_CREDENTIALS_CODE:
                         raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS")
                     raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
                 step = "authent-info"
@@ -976,6 +1064,7 @@ class BrowserBankClient(HttpxBankClient):
             except Exception:
                 pass
             url = page.url
+            self._raise_for_spa_message(url, during_login=not approval_started)
 
             if "afficheSynthese" in url or "synthese_ccp" in url:
                 state["session_ready"] = True
@@ -1002,7 +1091,7 @@ class BrowserBankClient(HttpxBankClient):
                 body = ""
             if "formAccesCompte" in body:
                 raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS")
-            if "Se déconnecter" in body or "Mon profil" in body:
+            if await self._looks_logged_in(page, url):
                 state["session_ready"] = True
                 await self.pending.repark(process_id, state, "TOO_MANY_PENDING")
                 log.info("La Banque Postale browser login ready path=%s", urlparse(url).path)
@@ -1011,6 +1100,13 @@ class BrowserBankClient(HttpxBankClient):
                 await self.pending.repark(process_id, state, "TOO_MANY_PENDING")
                 log.info("La Banque Postale browser login awaits mobile approval")
                 return
+            # Path only, never the query or the page text: tells a submit that
+            # never left the form apart from an unknown bank page.
+            log.warning(
+                "La Banque Postale unexpected page path=%s left_form=%s",
+                _log_path(url),
+                url != form_url,
+            )
             self._log_failure_page("unexpected")
             raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
         except HTTPException:
@@ -1045,7 +1141,13 @@ class BrowserBankClient(HttpxBankClient):
                     )
                     self._log_failure_page("approval-error")
                     raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
-                await asyncio.sleep(2)
+                self._raise_for_spa_message(url, during_login=False)
+                # After the approval the app leaves `/auth/` for the client
+                # area; its landing page is not pinned.
+                if await self._looks_logged_in(page, url):
+                    return self._serialize_browser(await state["context"].cookies())
+                await asyncio.sleep(APPROVAL_POLL_SECONDS)
+            log.warning("La Banque Postale approval timed out path=%s", _log_path(page.url))
             raise HTTPException(status_code=408, detail="APP_VALIDATION_TIMEOUT")
         finally:
             await self._dispose(state)
@@ -1074,15 +1176,54 @@ class BrowserBankClient(HttpxBankClient):
         await super()._dispose(state)
 
     @staticmethod
-    async def _wait_for_url_change(page: Any, previous: str, timeout: float) -> str:
-        """Return the page URL as soon as it leaves ``previous``."""
+    async def _wait_for_submit(
+        page: Any, previous: str, timeout: float, screens: tuple[str, ...]
+    ) -> tuple[str | None, str]:
+        """Return ``(None, url)`` once the URL leaves ``previous``, or the first
+        of ``screens`` (component tags) rendered in place. On timeout the
+        screen is ``None`` and the URL unchanged."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             url = page.url
             if url != previous:
-                return url
+                return None, url
+            for screen in screens:
+                try:
+                    shown = await page.locator(screen).count()
+                except Exception:  # a navigation is replacing the document
+                    shown = 0
+                if shown:
+                    return screen, url
             await asyncio.sleep(0.5)
-        return page.url
+        return None, page.url
+
+    @staticmethod
+    def _raise_for_spa_message(url: str, during_login: bool) -> None:
+        """Fail on the app's `/message/<code>` route; a refused password is 401."""
+        path = urlsplit(url).path
+        if not path.startswith(SPA_MESSAGE_PATH):
+            return
+        code = path[len(SPA_MESSAGE_PATH):].split("/")[0]
+        if during_login:
+            log.warning("La Banque Postale login refused param=%s", code)
+            BrowserBankClient._log_failure_page("login-refused")
+            if code == INVALID_CREDENTIALS_CODE:
+                raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS")
+        else:
+            log.warning("La Banque Postale approval failed param=%s", code)
+            BrowserBankClient._log_failure_page("approval-error")
+        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
+
+    @staticmethod
+    async def _looks_logged_in(page: Any, url: str) -> bool:
+        """The client area: out of the `/auth/` login app, with a session marker."""
+        if "/auth/" in urlsplit(url).path:
+            return False
+        try:
+            body = await page.content()
+        except Exception:  # the page may be navigating
+            return False
+        return any(marker in body for marker in LOGGED_IN_MARKERS)
 
     @staticmethod
     async def _goto(page: Any, url: str) -> None:

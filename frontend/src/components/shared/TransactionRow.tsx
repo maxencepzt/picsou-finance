@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { Transaction } from '@/types/api'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
@@ -15,19 +16,27 @@ interface TransactionRowProps {
 
 /**
  * One ledger row. A CORUM Life operation shows its own label even when a merchant label exists;
- * a budget-neutral row carries an "in contract" badge to say it stays out of the budget.
+ * a budget-neutral row carries a badge to say it stays out of the budget: "in contract" for a
+ * CORUM Life operation, "not in budget" for any other.
  */
-export function TransactionRow({ transaction: tx, logoUrlFor, onClick, accountProvider }: TransactionRowProps) {
+export const TransactionRow = memo(function TransactionRow({ transaction: tx, logoUrlFor, onClick, accountProvider }: TransactionRowProps) {
   const { t } = useTranslation()
-  const label = isCorumLifeOperation(tx, accountProvider)
+  const corum = isCorumLifeOperation(tx, accountProvider)
+  const label = corum
     ? transactionDescription(tx, t, accountProvider)
     : tx.merchantLabel || transactionDescription(tx, t, accountProvider)
+  const badge = corum ? 'inContract' : 'notInBudget'
   return (
     <div
       role={onClick ? 'button' : undefined}
       tabIndex={onClick ? 0 : undefined}
       onClick={() => onClick?.(tx)}
-      onKeyDown={(e) => { if (onClick && (e.key === 'Enter' || e.key === ' ')) onClick(tx) }}
+      onKeyDown={(e) => {
+        if (onClick && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault()
+          onClick(tx)
+        }
+      }}
       className={cn(
         'flex items-center justify-between rounded-xl px-4 py-3 transition-colors',
         onClick ? 'cursor-pointer hover:bg-muted/60' : 'hover:bg-muted/60',
@@ -46,10 +55,10 @@ export function TransactionRow({ transaction: tx, logoUrlFor, onClick, accountPr
             </p>
             {tx.budgetNeutral && (
               <span
-                title={t('accounts.inContractHint')}
+                title={t(`accounts.${badge}Hint`)}
                 className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground shrink-0"
               >
-                {t('accounts.inContract')}
+                {t(`accounts.${badge}`)}
               </span>
             )}
             {tx.isManual && (
@@ -75,4 +84,4 @@ export function TransactionRow({ transaction: tx, logoUrlFor, onClick, accountPr
       />
     </div>
   )
-}
+})

@@ -1,8 +1,9 @@
 import { useTranslation } from 'react-i18next'
-import { useNavigate } from 'react-router'
+import { useLocation, useNavigate } from 'react-router'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
-import { cn, formatPercent, localeFromLanguage } from '@/lib/utils'
+import { buildBackState } from '@/lib/back-navigation'
+import { cn, formatPercent, localeFromLanguage, toDate } from '@/lib/utils'
 import type { RealEstatePropertyLine } from '@/types/api'
 
 interface PropertyFinancingCardProps {
@@ -19,6 +20,7 @@ interface PropertyFinancingCardProps {
 export function PropertyFinancingCard({ line }: PropertyFinancingCardProps) {
   const { t, i18n } = useTranslation()
   const navigate = useNavigate()
+  const location = useLocation()
   const locale = localeFromLanguage(i18n.resolvedLanguage ?? i18n.language)
 
   if (line.loans.length === 0) return null
@@ -64,7 +66,7 @@ export function PropertyFinancingCard({ line }: PropertyFinancingCardProps) {
             <li key={loan.accountId}>
               <button
                 type="button"
-                onClick={() => navigate(`/accounts/${loan.accountId}`)}
+                onClick={() => navigate(`/accounts/${loan.accountId}`, { state: buildBackState(location) })}
                 className="flex min-h-10 w-full items-center justify-between gap-3 rounded-xl px-2 py-1.5 text-left transition-colors hover:bg-muted/50"
               >
                 <span className="min-w-0">
@@ -78,7 +80,7 @@ export function PropertyFinancingCard({ line }: PropertyFinancingCardProps) {
                   {loan.endDate && (
                     <span className="block text-xs text-muted-foreground">
                       {new Intl.DateTimeFormat(locale, { month: 'short', year: 'numeric' })
-                        .format(new Date(loan.endDate))}
+                        .format(toDate(loan.endDate))}
                     </span>
                   )}
                 </span>

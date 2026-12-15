@@ -9,9 +9,10 @@ import { NativeSelect } from '@/components/shared/NativeSelect'
 import { SegmentedControl } from '@/components/shared/SegmentedControl'
 import { FileDropZone, PanelActions, PanelStat } from '@/components/sync/ProviderPanel'
 import { PANEL_ACTION, PANEL_INPUT, PANEL_SEGMENTED_WRAP, PANEL_SELECT } from '@/components/sync/panel-styles'
+import { ColorPicker } from '@/components/shared/ColorPicker'
 import { useMoney } from '@/hooks/use-money'
 import { ArrowLeft, ArrowRight, Check, CheckCircle2 } from 'lucide-react'
-import { ACCOUNT_COLORS, ACCOUNT_TYPES } from '@/lib/constants'
+import { ACCOUNT_TYPES } from '@/lib/constants'
 import { cn } from '@/lib/utils'
 import { availableTargets } from '@/features/sync/finary-mappings'
 import type { FinaryStep, NewAccountField } from '@/features/sync/use-finary-import'
@@ -175,7 +176,7 @@ export function FinaryMappingStep({
               <option key={acc.id} value={acc.id}>
                 {modal
                   ? `${acc.name} (${acc.type})`
-                  : `${acc.name} (${acc.type}) — ${money.amount(acc.currentBalance)}`}
+                  : `${acc.name} (${acc.type}) — ${money.amount(acc.currentBalance, acc.currency || undefined)}`}
               </option>
             ))}
           </NativeSelect>
@@ -230,24 +231,10 @@ export function FinaryMappingStep({
             </div>
             <div className="space-y-1.5 sm:col-span-2">
               <Label>{t('accounts.color')}</Label>
-              <div className="flex flex-wrap gap-2">
-                {ACCOUNT_COLORS.map((color) => (
-                  <button
-                    key={color}
-                    type="button"
-                    aria-label={color}
-                    aria-pressed={mapping.newAccount?.color === color}
-                    className={cn(
-                      'size-8 rounded-full border-2 transition-[border-color,box-shadow]',
-                      mapping.newAccount?.color === color
-                        ? 'border-background ring-2 ring-foreground'
-                        : 'border-transparent',
-                    )}
-                    style={{ backgroundColor: color }}
-                    onClick={() => onNewAccountField(index, 'color', color)}
-                  />
-                ))}
-              </div>
+              <ColorPicker
+                value={mapping.newAccount?.color ?? ''}
+                onChange={(color) => onNewAccountField(index, 'color', color)}
+              />
             </div>
           </div>
         )}

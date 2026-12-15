@@ -2,14 +2,16 @@ import { useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { ChevronRight, Loader2, LogOut, Pencil } from 'lucide-react'
+import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { useLogout } from '@/features/auth/hooks'
 import { useRevokeAllSessionsExceptCurrent, useSessions } from '@/features/mfa/hooks'
-import { api } from '@/lib/api-client'
-import { getErrorStatus } from '@/lib/errors'
+import { authApi } from '@/features/auth/api'
+import { formatApiError, getErrorStatus } from '@/lib/errors'
 import { useAuthStore } from '@/stores/auth-store'
 import { ROW_BUTTON, SettingRow, SettingsCard } from '../SettingRow'
+import { DeletedAccountsSection } from './DeletedAccountsSection'
 
 function UsernameRow() {
   const { t } = useTranslation()
@@ -39,7 +41,7 @@ function UsernameRow() {
     setSaving(true)
     setError(null)
     try {
-      await api.patch('/auth/username', { newUsername: trimmed })
+      await authApi.changeUsername(trimmed)
       setUsername(trimmed)
       setEditing(false)
     } catch (err: unknown) {
@@ -99,6 +101,18 @@ function SensitiveZone() {
   const revokeOthers = useRevokeAllSessionsExceptCurrent()
   // Unknown until the list arrives: the button waits, but "no other device" is not claimed yet.
   const otherCount = Array.isArray(sessions) ? sessions.filter((s) => !s.current).length : null
+  const [confirmRevokeOthers, setConfirmRevokeOthers] = useState(false)
+  const [revokeOthersError, setRevokeOthersError] = useState<string | null>(null)
+
+  async function handleConfirmRevokeOthers() {
+    setRevokeOthersError(null)
+    try {
+      await revokeOthers.mutateAsync()
+      setConfirmRevokeOthers(false)
+    } catch (err) {
+      setRevokeOthersError(formatApiError(err, t))
+    }
+  }
 
   // Through the server-side /auth/logout (useLogout), not just the local flag: otherwise the
   // session cookies stay valid and RequireAuth's probe signs the user straight back in.
@@ -116,7 +130,10 @@ function SensitiveZone() {
           variant="destructive"
           size="xs"
           className={ROW_BUTTON}
-          onClick={() => revokeOthers.mutate()}
+          onClick={() => {
+            setRevokeOthersError(null)
+            setConfirmRevokeOthers(true)
+          }}
           disabled={!otherCount || revokeOthers.isPending}
         >
           {revokeOthers.isPending && <Loader2 className="animate-spin" aria-hidden="true" />}
@@ -129,6 +146,21 @@ function SensitiveZone() {
           {t('settings.logout')}
         </Button>
       </SettingRow>
+      <ConfirmDialog
+        open={confirmRevokeOthers}
+        onOpenChange={(open) => {
+          if (!open && revokeOthers.isPending) return
+          setConfirmRevokeOthers(open)
+          if (!open) setRevokeOthersError(null)
+        }}
+        title={t('settings.sessionsRevokeAllOthersTitle')}
+        description={t('settings.sessionsRevokeAllOthersDesc')}
+        confirmLabel={t('settings.sessionsRevokeAllOthers')}
+        variant="destructive"
+        loading={revokeOthers.isPending}
+        error={revokeOthersError ?? undefined}
+        onConfirm={() => void handleConfirmRevokeOthers()}
+      />
     </SettingsCard>
   )
 }
@@ -151,6 +183,9 @@ export function AccountSection() {
             </Button>
           </SettingRow>
         )}
+      </SettingsCard>
+      <SettingsCard title={t('settings.deletedAccounts.title')} description={t('settings.deletedAccounts.description')}>
+        <DeletedAccountsSection />
       </SettingsCard>
       <SensitiveZone />
     </>

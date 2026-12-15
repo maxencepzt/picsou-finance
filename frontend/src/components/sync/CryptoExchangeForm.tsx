@@ -11,7 +11,7 @@ import { Eye, EyeOff, KeyRound, Loader2, Lock } from 'lucide-react'
 import type { ExchangeType } from '@/types/api'
 import { SUPPORTED_EXCHANGES, exchangeRequiresApiPassphrase, exchangeRequiresApiSecret } from '@/types/api'
 import { useAddCryptoExchange } from '@/features/sync/hooks'
-import { extractErrorMessage, getErrorDetail } from '@/lib/errors'
+import { extractErrorMessage, formatApiError, getErrorCode, okxErrorKey } from '@/lib/errors'
 import { EXCHANGE_API_KEY_MAX_LENGTH, EXCHANGE_API_PASSPHRASE_MAX_LENGTH, EXCHANGE_API_SECRET_MAX_LENGTH } from '@/lib/constants'
 
 interface CryptoExchangeFormProps {
@@ -70,14 +70,15 @@ export function CryptoExchangeForm({ onSuccess, onCancel, variant }: CryptoExcha
         // user to check a secret they were never asked for sends them looking for a field that
         // does not exist.
         onError: (err: unknown) => {
-          const fallback = t(requiresPassphrase
+          const key = okxErrorKey(getErrorCode(err))
+          if (key) {
+            setError(t(key))
+            return
+          }
+          const fallbackKey = requiresPassphrase
             ? 'common.error'
-            : requiresSecret ? 'sync.exchanges.connectError' : 'sync.exchanges.connectErrorKeyOnly')
-          setError(
-            modal
-              ? getErrorDetail(err) || (err as { message?: string })?.message || fallback
-              : extractErrorMessage(err) || fallback,
-          )
+            : requiresSecret ? 'sync.exchanges.connectError' : 'sync.exchanges.connectErrorKeyOnly'
+          setError(modal ? formatApiError(err, t, fallbackKey) : extractErrorMessage(err) || t(fallbackKey))
         },
       },
     )
@@ -121,7 +122,7 @@ export function CryptoExchangeForm({ onSuccess, onCancel, variant }: CryptoExcha
         </div>
 
         {requiresRegion && (
-          <PanelField id="exchange-region" label={t('sync.exchanges.region')} hint={t('sync.exchanges.regionHelp')}>
+          <PanelField id="exchange-region" label={t('sync.exchanges.region')} hint={t(exchangeType === 'OKX' ? 'sync.exchanges.okxRegionHelp' : 'sync.exchanges.regionHelp')}>
             <NativeSelect
               id="exchange-region"
               className={PANEL_SELECT}

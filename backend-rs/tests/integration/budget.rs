@@ -1,0 +1,1988 @@
+//! Integration tests of the budget module (track T3), over HTTP.
+
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use picsou::budget::ai_job::{
+    AiCategorizer, CategorizationInput, CategorizationResult, CategoryOption, CategorySuggestion,
+    Example,
+};
+use picsou::budget::logos::DuckDuckGo;
+use picsou::ledger::accounts::{self, NewAccount};
+use picsou::ledger::model::{Account, AccountType, NewTransaction};
+use picsou::ledger::transactions;
+use picsou::testing::{Client, TestApp, epoch};
+use rust_decimal::Decimal;
+use serde_json::{Value, json};
+
+fn d(v: &str) -> Decimal {
+    v.parse().unwrap()
+}
+
+fn day(v: &str) -> NaiveDate {
+    v.parse().unwrap()
+}
+
+struct Ctx {
+    app: TestApp,
+    member: i64,
+    client: Client,
+}
+
+async fn ctx() -> Ctx {
+    let app = TestApp::with_admin().await;
+    let (_, member) = app.create_member("alice", "password-1234").await;
+    let client = app.login("alice", "password-1234").await;
+    Ctx {
+        app,
+        member,
+        client,
+    }
+}
+
+impl Ctx {
+    async fn account(&self, name: &str, account_type: AccountType) -> Account {
+        let mut draft = NewAccount::new(self.member, name, account_type);
+        draft.current_balance = d("1000");
+        accounts::insert(&self.app.state.db, &draft, epoch())
+            .await
+            .unwrap()
+    }
+
+    async fn tx(
+        &self,
+        account: &Account,
+        date: &str,
+        amount: &str,
+        label: &str,
+        category: Option<i64>,
+    ) -> i64 {
+        let mut row = NewTransaction::new(account.id, day(date), label, d(amount));
+        row.counterparty = Some(label.to_owned());
+        row.category_id = category;
+        transactions::insert(&self.app.state.db, &row, epoch())
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn category(&self, name: &str, kind: &str, parent: Option<i64>) -> i64 {
+        let r = self
+            .client
+            .post("/api/categories")
+            .json(&json!({"name": name, "kind": kind, "parentId": parent}))
+            .send()
+            .await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        r.json()["id"].as_i64().unwrap()
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let r = self.client.get(path).send().await;
+        assert_eq!(r.status, 200, "{path}: {}", r.text());
+        r.json()
+    }
+}
+
+fn num(v: &Value) -> String {
+    v.to_string()
+}
+
+#[tokio::test]
+async fn categories_are_seeded_on_first_read_and_follow_the_one_level_tree() {
+    let c = ctx().await;
+    let all = c.get("/api/categories").await;
+    assert_eq!(all.as_array().unwrap().len(), 20);
+    assert_eq!(all[0]["name"], "Courses");
+
+    let leisure = c.category("Sorties", "EXPENSE", None).await;
+    assert_eq!(c.get("/api/categories").await[20]["sortOrder"], 20);
+    let cinema = c.category("Cinéma", "EXPENSE", Some(leisure)).await;
+    let r = c
+        .client
+        .post("/api/categories")
+        .json(&json!({"name": "Prime", "kind": "INCOME", "parentId": leisure}))
+        .send()
+        .await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()["detail"].clone()),
+        (400, json!("A sub-category must share its parent's kind"))
+    );
+    let r = c
+        .client
+        .post("/api/categories")
+        .json(&json!({"name": "x", "kind": "EXPENSE", "parentId": cinema}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["detail"],
+        "Categories support a single level of nesting"
+    );
+    let r = c
+        .client
+        .put(&format!("/api/categories/{cinema}"))
+        .json(&json!({"name": "x", "kind": "EXPENSE", "parentId": cinema}))
+        .send()
+        .await;
+    assert_eq!(r.json()["detail"], "A category cannot be its own parent");
+    let r = c
+        .client
+        .put(&format!("/api/categories/{leisure}"))
+        .json(&json!({"name": "x", "kind": "INCOME"}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["detail"],
+        "A category with sub-categories cannot change kind"
+    );
+    let r = c
+        .client
+        .post("/api/categories")
+        .json(&json!({"name": "x", "kind": "EXPENSE", "parentId": 999999}))
+        .send()
+        .await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()["detail"].clone()),
+        (404, json!("Category not found"))
+    );
+    let r = c
+        .client
+        .post("/api/categories")
+        .json(&json!({"name": " "}))
+        .send()
+        .await;
+    assert_eq!(r.status, 422);
+    assert_eq!(
+        r.json()["errors"],
+        json!({"name": "must not be blank", "kind": "must not be null"})
+    );
+
+    let r = c
+        .client
+        .delete(&format!("/api/categories/{leisure}"))
+        .send()
+        .await;
+    assert_eq!(r.status, 204);
+    let all = c.get("/api/categories").await;
+    let archived: Vec<_> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["archived"] == true)
+        .map(|x| x["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(archived, vec![leisure, cinema]);
+    let r = c
+        .client
+        .post(&format!("/api/categories/{leisure}/unarchive"))
+        .send()
+        .await;
+    assert_eq!(r.json()["archived"], false);
+    assert!(
+        c.get("/api/categories")
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["archived"] == false)
+    );
+}
+
+#[tokio::test]
+async fn categories_are_member_scoped() {
+    let c = ctx().await;
+    let mine = c.category("Mine", "EXPENSE", None).await;
+    c.app.create_member("bob", "password-1234").await;
+    let bob = c.app.login("bob", "password-1234").await;
+    let r = bob
+        .put(&format!("/api/categories/{mine}"))
+        .json(&json!({"name": "x", "kind": "EXPENSE"}))
+        .send()
+        .await;
+    assert_eq!(r.status, 404);
+    let r = bob
+        .post("/api/budgets")
+        .json(&json!({"categoryId": mine, "monthlyLimit": 10}))
+        .send()
+        .await;
+    assert_eq!(r.status, 404);
+}
+
+#[tokio::test]
+async fn settings_are_created_on_first_read_and_validated() {
+    let c = ctx().await;
+    let s = c.get("/api/budget/settings").await;
+    assert_eq!(
+        s,
+        json!({"cycleStartDay": 1, "logoFetchEnabled": false, "aiAvailable": false,
+        "aiMode": "AUTO_HIGH_CONFIDENCE", "aiConfidenceThreshold": 75,
+        "currentCycleStart": "2026-01-01", "currentCycleEnd": "2026-01-31"})
+    );
+    let rows: i64 =
+        picsou::db::query_scalar("SELECT COUNT(*) FROM budget_settings WHERE member_id = $1")
+            .bind(c.member)
+            .fetch_one(&c.app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
+    let r = c
+        .client
+        .put("/api/budget/settings")
+        .json(&json!({"cycleStartDay": 25, "aiMode": "SUGGEST", "aiConfidenceThreshold": 80}))
+        .send()
+        .await;
+    assert_eq!(r.json()["currentCycleStart"], "2025-12-25");
+    assert_eq!(r.json()["currentCycleEnd"], "2026-01-24");
+    let r = c
+        .client
+        .put("/api/budget/settings")
+        .json(&json!({"cycleStartDay": 29, "aiConfidenceThreshold": 101}))
+        .send()
+        .await;
+    assert_eq!(r.status, 422);
+    assert_eq!(
+        r.json()["errors"],
+        json!({"cycleStartDay": "must be less than or equal to 28",
+        "aiMode": "must not be null", "aiConfidenceThreshold": "must be less than or equal to 100"})
+    );
+    let r = c
+        .client
+        .put("/api/budget/settings")
+        .json(&json!({"aiMode": "SUGGEST"}))
+        .header("Accept-Language", "fr")
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["errors"]["cycleStartDay"],
+        "doit être supérieur ou égal à 1"
+    );
+}
+
+#[tokio::test]
+async fn envelopes_score_the_current_cycle_with_refunds_rollups_and_java_scales() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let food = c.category("Food", "EXPENSE", None).await;
+    let snacks = c.category("Snacks", "EXPENSE", Some(food)).await;
+
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": food, "monthlyLimit": 400.0}))
+        .send()
+        .await;
+    assert_eq!(r.status, 201);
+    let created = r.json();
+    assert_eq!(
+        (
+            num(&created["spent"]),
+            num(&created["percent"]),
+            num(&created["remaining"])
+        ),
+        ("0".into(), "0.0000".into(), "400.0".into())
+    );
+    assert_eq!(created["rollup"], true);
+    let id = created["id"].as_i64().unwrap();
+
+    c.tx(&checking, "2026-01-05", "-123.45", "Shop", Some(food))
+        .await;
+    c.tx(&checking, "2026-01-06", "-100", "Chips", Some(snacks))
+        .await;
+    c.tx(&checking, "2026-01-07", "20", "Refund", Some(food))
+        .await;
+    c.tx(&checking, "2025-12-31", "-999", "Last month", Some(food))
+        .await;
+    let hidden = c.account("Copy", AccountType::Checking).await;
+    picsou::db::query("UPDATE account SET hidden = true WHERE id = $1")
+        .bind(hidden.id)
+        .execute(&c.app.state.db)
+        .await
+        .unwrap();
+    c.tx(&hidden, "2026-01-05", "-500", "Dup", Some(food)).await;
+
+    let b = &c.get("/api/budgets").await[0];
+    assert_eq!(num(&b["spent"]), "203.45000000");
+    assert_eq!(num(&b["monthlyLimit"]), "400.00");
+    assert_eq!(num(&b["remaining"]), "196.55000000");
+    assert_eq!(num(&b["percent"]), "50.8600");
+    assert_eq!(b["overBudget"], false);
+
+    let r = c
+        .client
+        .put(&format!("/api/budgets/{id}"))
+        .json(&json!({"categoryId": food, "monthlyLimit": 150.5}))
+        .send()
+        .await;
+    assert_eq!(num(&r.json()["monthlyLimit"]), "150.5");
+    assert_eq!(r.json()["overBudget"], true);
+
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": snacks, "monthlyLimit": 10}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["detail"],
+        "This category's parent already has a budget"
+    );
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": food, "monthlyLimit": 10}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["detail"],
+        "A budget already exists for this category"
+    );
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": food, "monthlyLimit": -1}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["errors"],
+        json!({"monthlyLimit": "must be greater than or equal to 0"})
+    );
+
+    assert_eq!(
+        c.client
+            .delete(&format!("/api/budgets/{id}"))
+            .send()
+            .await
+            .status,
+        204
+    );
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": snacks, "monthlyLimit": 10}))
+        .send()
+        .await;
+    assert_eq!(r.status, 201);
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": food, "monthlyLimit": 10}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["detail"],
+        "A sub-category of this category already has a budget"
+    );
+    assert_eq!(
+        c.client.delete("/api/budgets/424242").send().await.json()["detail"],
+        "Budget not found"
+    );
+}
+
+#[tokio::test]
+async fn budget_totals_only_include_the_members_visible_non_neutral_rows() {
+    let c = ctx().await;
+    let visible = c.account("Visible", AccountType::Checking).await;
+    let hidden = c.account("Hidden", AccountType::Checking).await;
+    let deleted = c.account("Deleted", AccountType::Savings).await;
+    let (_, other) = c.app.create_member("second", "password-1234").await;
+    let foreign = accounts::insert(
+        &c.app.state.db,
+        &NewAccount::new(other, "Other", AccountType::Checking),
+        epoch(),
+    )
+    .await
+    .unwrap();
+    for account in [&hidden, &deleted, &foreign] {
+        c.tx(account, "2026-01-03", "-99", "Excluded", None).await;
+    }
+    let db = &c.app.state.db;
+    picsou::db::query("UPDATE account SET hidden = true WHERE id = $1")
+        .bind(hidden.id)
+        .execute(db)
+        .await
+        .unwrap();
+    picsou::db::query("UPDATE account SET deleted_at = $1 WHERE id = $2")
+        .bind(epoch())
+        .bind(deleted.id)
+        .execute(db)
+        .await
+        .unwrap();
+    let mut neutral = NewTransaction::new(visible.id, day("2026-01-03"), "Copy", d("-50"));
+    neutral.budget_neutral = true;
+    transactions::insert(db, &neutral, epoch()).await.unwrap();
+    c.tx(&visible, "2026-01-03", "-12.34", "Purchase", None)
+        .await;
+
+    for path in ["/api/cashflow", "/api/cashflow/flow"] {
+        assert_eq!(num(&c.get(path).await["expense"]), "12.34000000", "{path}");
+    }
+    let spending = c.get("/api/spending/by-category").await;
+    assert_eq!(num(&spending["totalExpense"]), "12.34000000");
+    assert_eq!(spending["categories"][0]["count"], 1);
+    assert_eq!(
+        num(&c.get("/api/allocation").await["totalStock"]),
+        "1000.00000000"
+    );
+}
+
+#[tokio::test]
+async fn cashflow_splits_by_sign_excludes_transfers_and_buckets_per_cycle() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let transfer = c.category("Move", "TRANSFER", None).await;
+    c.tx(&checking, "2026-01-02", "2000", "Salary", None).await;
+    c.tx(&checking, "2026-01-03", "-500", "Rent", None).await;
+    c.tx(
+        &checking,
+        "2026-01-04",
+        "-300",
+        "To savings",
+        Some(transfer),
+    )
+    .await;
+    c.tx(&checking, "2025-12-10", "-50", "December", None).await;
+
+    let cf = c.get("/api/cashflow").await;
+    assert_eq!(
+        (cf["from"].clone(), cf["to"].clone()),
+        (json!("2026-01-01"), json!("2026-01-31"))
+    );
+    assert_eq!(
+        (num(&cf["income"]), num(&cf["expense"]), num(&cf["net"])),
+        (
+            "2000.00000000".into(),
+            "500.00000000".into(),
+            "1500.00000000".into()
+        )
+    );
+    assert_eq!(cf["series"].as_array().unwrap().len(), 1);
+    assert_eq!(cf["series"][0]["label"], "2026-01");
+
+    let past = c.get("/api/cashflow?period=CYCLE&anchor=2025-12-20").await;
+    assert_eq!(past["from"], "2025-12-01");
+    assert_eq!(num(&past["expense"]), "50.00000000");
+    let ytd = c.get("/api/cashflow?period=YTD&anchor=2025-12-31").await;
+    assert_eq!(
+        (ytd["from"].clone(), ytd["to"].clone()),
+        (json!("2025-01-01"), json!("2025-12-31"))
+    );
+    assert_eq!(ytd["series"].as_array().unwrap().len(), 12);
+
+    let r = c.client.get("/api/cashflow?period=MONTH").send().await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()["detail"].clone()),
+        (400, json!("Failed to convert 'period' with value: 'MONTH'"))
+    );
+    let r = c.client.get("/api/cashflow?anchor=nope").send().await;
+    assert_eq!(
+        r.json()["detail"],
+        "Failed to convert 'anchor' with value: 'nope'"
+    );
+}
+
+#[tokio::test]
+async fn flow_balances_the_hub_with_savings_and_unspent() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let livret = c.account("Livret A", AccountType::LivretA).await;
+    let transfer = c.category("Move", "TRANSFER", None).await;
+    let salary = c.category("Pay", "INCOME", None).await;
+    c.tx(&checking, "2026-01-02", "2000", "Salary", Some(salary))
+        .await;
+    c.tx(&checking, "2026-01-03", "-500", "Rent", None).await;
+    c.tx(&checking, "2026-01-04", "-300", "To livret", Some(transfer))
+        .await;
+    c.tx(
+        &livret,
+        "2026-01-04",
+        "300",
+        "From checking",
+        Some(transfer),
+    )
+    .await;
+
+    let f = c.get("/api/cashflow/flow").await;
+    let types: Vec<_> = f["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        types,
+        vec!["INCOME", "HUB", "EXPENSE", "SAVINGS", "UNSPENT"]
+    );
+    assert_eq!(f["nodes"][3]["key"], format!("acct:{}", livret.id));
+    assert_eq!(f["nodes"][3]["assetClass"], "SAVINGS");
+    assert_eq!(f["nodes"][2]["key"], "__expense_uncat__");
+    assert!(f["nodes"][1].get("label").is_none());
+    assert_eq!(num(&f["saved"]), "300.00000000");
+    assert_eq!(num(&f["transferredOut"]), "0");
+    let unspent = f["links"].as_array().unwrap().last().unwrap();
+    assert_eq!(num(&unspent["value"]), "1200.00000000");
+
+    let empty = c.get("/api/cashflow/flow?anchor=2024-06-01").await;
+    assert_eq!(empty["nodes"], json!([]));
+    assert_eq!(num(&empty["income"]), "0");
+}
+
+#[tokio::test]
+async fn flow_balances_multi_livret_withdrawal_and_deposit_with_negative_net() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let ldds = c.account("LDDS", AccountType::Ldds).await;
+    let lep = c.account("LEP", AccountType::Lep).await;
+    let transfer = c.category("Move", "TRANSFER", None).await;
+    let salary = c.category("Pay", "INCOME", None).await;
+    let housing = c.category("Housing", "EXPENSE", None).await;
+
+    c.tx(&checking, "2026-01-02", "2400", "Salary", Some(salary))
+        .await;
+    c.tx(&checking, "2026-01-05", "-2550.25", "Rent", Some(housing))
+        .await;
+    c.tx(&ldds, "2026-01-10", "-1500", "To checking", Some(transfer))
+        .await;
+    c.tx(&checking, "2026-01-10", "1500", "LDDS", Some(transfer))
+        .await;
+    c.tx(&checking, "2026-01-12", "-800", "To LEP", Some(transfer))
+        .await;
+    c.tx(&lep, "2026-01-12", "800", "Checking", Some(transfer))
+        .await;
+
+    let f = c.get("/api/cashflow/flow").await;
+    let types: Vec<_> = f["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "INCOME",
+            "WITHDRAWAL",
+            "HUB",
+            "EXPENSE",
+            "SAVINGS",
+            "UNSPENT"
+        ]
+    );
+    assert_eq!(f["nodes"][1]["key"], format!("acct:{}", ldds.id));
+    assert_eq!(f["nodes"][1]["assetClass"], "SAVINGS");
+    assert_eq!(f["nodes"][4]["key"], format!("acct:{}", lep.id));
+    assert_eq!(f["nodes"][4]["assetClass"], "SAVINGS");
+
+    assert_eq!(d(&num(&f["income"])), d("2400"));
+    assert_eq!(d(&num(&f["expense"])), d("2550.25"));
+    assert_eq!(d(&num(&f["net"])), d("-150.25"));
+    assert_eq!(d(&num(&f["withdrawn"])), d("1500"));
+    assert_eq!(d(&num(&f["saved"])), d("800"));
+    assert_eq!(d(&num(&f["transferredIn"])), d("0"));
+    assert_eq!(d(&num(&f["transferredOut"])), d("0"));
+
+    let links = f["links"].as_array().unwrap();
+    let into_hub: Decimal = links
+        .iter()
+        .filter(|l| l["target"].as_u64() == Some(2))
+        .map(|l| d(&num(&l["value"])))
+        .sum();
+    let out_of_hub: Decimal = links
+        .iter()
+        .filter(|l| l["source"].as_u64() == Some(2))
+        .map(|l| d(&num(&l["value"])))
+        .sum();
+    assert_eq!(into_hub, d("3900"));
+    assert_eq!(out_of_hub, d("3900"));
+    let unspent = links.last().unwrap();
+    assert_eq!(d(&num(&unspent["value"])), d("549.75"));
+}
+
+#[tokio::test]
+async fn flow_caps_expense_nodes_and_rolls_the_tail_into_more() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    for i in 1..=10 {
+        let cat = c.category(&format!("C{i}"), "EXPENSE", None).await;
+        c.tx(
+            &checking,
+            "2026-01-05",
+            &format!("-{}", i * 10),
+            "x",
+            Some(cat),
+        )
+        .await;
+    }
+    let f = c.get("/api/cashflow/flow").await;
+    let expense: Vec<_> = f["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["type"] == "EXPENSE")
+        .collect();
+    assert_eq!(expense.len(), 8);
+    assert_eq!(expense[7]["key"], "__expense_more__");
+    let more = f["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["target"].as_u64() == Some(1 + 1 + 7))
+        .unwrap();
+    assert_eq!(num(&more["value"]), "60.00000000");
+}
+
+#[tokio::test]
+async fn spending_ranks_leaves_with_parents_and_drills_a_subtree() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let food = c.category("Food", "EXPENSE", None).await;
+    let snacks = c.category("Snacks", "EXPENSE", Some(food)).await;
+    let drinks = c.category("Drinks", "EXPENSE", Some(food)).await;
+    c.tx(&checking, "2026-01-05", "-30", "a", Some(food)).await;
+    c.tx(&checking, "2026-01-06", "-60", "b", Some(snacks))
+        .await;
+    c.tx(&checking, "2026-01-07", "-10", "c", None).await;
+    c.tx(&checking, "2026-01-08", "50", "income", None).await;
+
+    let s = c.get("/api/spending/by-category").await;
+    assert_eq!(num(&s["totalExpense"]), "100.00000000");
+    let cats = s["categories"].as_array().unwrap();
+    assert_eq!(cats.len(), 3);
+    assert_eq!(cats[0]["categoryId"], snacks);
+    assert_eq!(cats[0]["parentId"], food);
+    assert_eq!(num(&cats[0]["share"]), "0.6000");
+    assert!(cats[1].get("parentId").is_none());
+    assert!(cats[2].get("categoryId").is_none());
+
+    let detail = c.get(&format!("/api/spending/category/{food}")).await;
+    assert_eq!(num(&detail["total"]), "-90.00000000");
+    assert_eq!(detail["count"], 2);
+    assert_eq!(detail["transactions"][0]["categoryName"], "Snacks");
+    let children = detail["children"].as_array().unwrap();
+    assert_eq!(children[0]["categoryId"], snacks);
+    assert_eq!(
+        (num(&children[1]["total"]), children[1]["count"].clone()),
+        ("0".into(), json!(0))
+    );
+    assert_eq!(children[1]["categoryId"], drinks);
+    assert_eq!(
+        c.client
+            .get("/api/spending/category/999999")
+            .send()
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn allocation_caps_pockets_at_the_parent_balance_and_skips_excluded_parents() {
+    let c = ctx().await;
+    let wallet = c.account("Wallet", AccountType::Checking).await;
+    let other = c.account("Other", AccountType::Other).await;
+    // The two savings pockets exceed the wallet's balance. The third belongs to a class
+    // outside the allocation and cannot add stock of its own.
+    for (name, parent) in [("A", wallet.id), ("B", wallet.id), ("C", other.id)] {
+        let mut pocket = NewAccount::new(c.member, name, AccountType::Savings);
+        pocket.current_balance = d("700");
+        pocket.parent_account_id = Some(parent);
+        accounts::insert(&c.app.state.db, &pocket, epoch())
+            .await
+            .unwrap();
+    }
+
+    let allocation = c.get("/api/allocation").await;
+    assert_eq!(d(&num(&allocation["totalStock"])), d("1000"));
+    let stock = &allocation["stock"];
+    assert_eq!(stock[1]["assetClass"], "SAVINGS");
+    assert_eq!(d(&num(&stock[1]["amount"])), d("1000"));
+}
+
+#[tokio::test]
+async fn allocation_groups_stock_by_class_and_counts_incoming_transfers() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let livret = c.account("Livret", AccountType::LivretA).await;
+    c.account("House", AccountType::RealEstate).await;
+    let transfer = c.category("Move", "TRANSFER", None).await;
+    c.tx(&checking, "2026-01-04", "-300", "out", Some(transfer))
+        .await;
+    c.tx(&livret, "2026-01-04", "300", "in", Some(transfer))
+        .await;
+    c.tx(&livret, "2026-01-05", "200", "in", Some(transfer))
+        .await;
+    let a = c.get("/api/allocation").await;
+    let classes: Vec<_> = a["stock"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["assetClass"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(classes, vec!["CURRENT", "SAVINGS"]);
+    assert_eq!(num(&a["stock"][0]["percent"]), "50.00");
+    assert_eq!(a["contributions"].as_array().unwrap().len(), 1);
+    assert_eq!(num(&a["totalContributions"]), "500.00000000");
+    assert_eq!(a["contributions"][0]["accountId"], livret.id);
+}
+
+#[tokio::test]
+async fn a_learned_rule_is_found_again_whatever_the_case_of_its_accents() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let food = c.category("Food", "EXPENSE", None).await;
+    let upper = c
+        .tx(&checking, "2026-01-02", "-12.00", "ÉPICERIE DU COIN", None)
+        .await;
+    let lower = c
+        .tx(&checking, "2026-01-03", "-8.00", "épicerie du coin", None)
+        .await;
+
+    for id in [upper, lower] {
+        let r = c
+            .client
+            .put(&format!("/api/transactions/{id}/category"))
+            .json(&json!({"categoryId": food, "createRule": true}))
+            .send()
+            .await;
+        assert_eq!(r.status, 204);
+    }
+
+    let rules = c.get("/api/categorization-rules").await;
+    assert_eq!(rules.as_array().unwrap().len(), 1, "{rules}");
+}
+
+#[tokio::test]
+async fn manual_categorization_learns_a_rule_and_never_overrides_a_manual_choice() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let subs = c.category("Subs", "EXPENSE", None).await;
+    let other = c.category("Other", "EXPENSE", None).await;
+    let first = c
+        .tx(&checking, "2026-01-02", "-9.99", "NETFLIX", None)
+        .await;
+    let second = c
+        .tx(&checking, "2026-01-03", "-9.99", "NETFLIX", None)
+        .await;
+    let manual = c
+        .tx(&checking, "2026-01-04", "-9.99", "NETFLIX", None)
+        .await;
+    let r = c
+        .client
+        .put(&format!("/api/transactions/{manual}/category"))
+        .json(&json!({"categoryId": other}))
+        .send()
+        .await;
+    assert_eq!(r.status, 204);
+
+    let r = c
+        .client
+        .put(&format!("/api/transactions/{first}/category"))
+        .json(&json!({"categoryId": subs, "createRule": true}))
+        .send()
+        .await;
+    assert_eq!(r.status, 204);
+    let rules = c.get("/api/categorization-rules").await;
+    assert_eq!(rules[0]["source"], "AUTO");
+    assert_eq!(rules[0]["matchType"], "COUNTERPARTY");
+    let tx_cat = |id: i64| {
+        let db = c.app.state.db.clone();
+        async move {
+            picsou::db::query_scalar::<Option<i64>>(
+                "SELECT category_id FROM \"transaction\" WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(tx_cat(second).await, Some(subs));
+    assert_eq!(tx_cat(manual).await, Some(other));
+    assert!(
+        c.get("/api/transactions/uncategorized")
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let r = c
+        .client
+        .put("/api/transactions/999999/category")
+        .json(&json!({"categoryId": subs}))
+        .send()
+        .await;
+    assert_eq!(r.json()["detail"], "Transaction not found");
+    let r = c
+        .client
+        .put(&format!("/api/transactions/{first}/category"))
+        .json(&json!({}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["errors"],
+        json!({"categoryId": "must not be null"})
+    );
+}
+
+#[tokio::test]
+async fn rules_crud_preview_and_recategorize() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let food = c.category("Food", "EXPENSE", None).await;
+    c.tx(&checking, "2026-01-02", "-12", "CARREFOUR CITY 12", None)
+        .await;
+    c.tx(&checking, "2026-01-03", "-5", "Bakery", None).await;
+
+    let p = c
+        .client
+        .post("/api/categorization-rules/preview")
+        .json(&json!({"matchType": "KEYWORD", "pattern": "  carrefour "}))
+        .send()
+        .await
+        .json();
+    assert_eq!(p["matchCount"], 1);
+    assert_eq!(p["transactions"][0]["date"], "2026-01-02");
+
+    let r = c.client.post("/api/categorization-rules").json(&json!({"matchType": "KEYWORDS_ALL", "pattern": " city carrefour ", "categoryId": food})).send().await;
+    assert_eq!(r.status, 201);
+    let rule = r.json();
+    assert_eq!(
+        (
+            rule["pattern"].clone(),
+            rule["priority"].clone(),
+            rule["source"].clone()
+        ),
+        (json!("city carrefour"), json!(0), json!("USER"))
+    );
+    let id = rule["id"].as_i64().unwrap();
+    let r = c
+        .client
+        .post("/api/categorization-rules/recategorize")
+        .send()
+        .await
+        .json();
+    assert_eq!(r, json!({"categorized": 1}));
+    assert_eq!(
+        c.get("/api/transactions/uncategorized")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let r = c.client.put(&format!("/api/categorization-rules/{id}")).json(&json!({"matchType": "KEYWORD", "pattern": "bakery", "categoryId": food, "priority": 5})).send().await;
+    assert_eq!(r.json()["priority"], 5);
+    assert_eq!(
+        c.client
+            .delete(&format!("/api/categorization-rules/{id}"))
+            .send()
+            .await
+            .status,
+        204
+    );
+    let r = c
+        .client
+        .delete(&format!("/api/categorization-rules/{id}"))
+        .send()
+        .await;
+    assert_eq!(r.json()["detail"], "Categorization rule not found");
+    let r = c
+        .client
+        .post("/api/categorization-rules")
+        .json(&json!({"pattern": ""}))
+        .send()
+        .await;
+    assert_eq!(r.status, 422);
+}
+
+#[tokio::test]
+async fn search_skips_hidden_accounts_unless_asked_and_requires_the_range() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let hidden = c.account("Hidden", AccountType::Checking).await;
+    picsou::db::query("UPDATE account SET hidden = true WHERE id = $1")
+        .bind(hidden.id)
+        .execute(&c.app.state.db)
+        .await
+        .unwrap();
+    c.tx(&checking, "2026-01-02", "-1", "a", None).await;
+    c.tx(&hidden, "2026-01-03", "-2", "b", None).await;
+    let all = c
+        .get("/api/transactions?from=2026-01-01&to=2026-01-31")
+        .await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    let one = c
+        .get(&format!(
+            "/api/transactions?from=2026-01-01&to=2026-01-31&accountId={}",
+            hidden.id
+        ))
+        .await;
+    assert_eq!(one[0]["accountName"], "Hidden");
+    let r = c.client.get("/api/transactions?to=2026-01-31").send().await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()["detail"].clone()),
+        (400, json!("Required parameter 'from' is not present."))
+    );
+}
+
+/// #838: a hidden account (often a second connector's copy of a bank account) counts nowhere in
+/// the budget, so its rows stay out of the review queue, the rule preview and the rule pass.
+#[tokio::test]
+async fn categorization_queue_leaves_hidden_accounts_out() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let hidden = c.account("Copy", AccountType::Checking).await;
+    picsou::db::query("UPDATE account SET hidden = true WHERE id = $1")
+        .bind(hidden.id)
+        .execute(&c.app.state.db)
+        .await
+        .unwrap();
+    let visible_row = c
+        .tx(&checking, "2026-01-02", "-12", "CARREFOUR CITY", None)
+        .await;
+    let hidden_row = c
+        .tx(&hidden, "2026-01-02", "-12", "CARREFOUR CITY", None)
+        .await;
+    let food = c.category("Food", "EXPENSE", None).await;
+
+    let queue = c.get("/api/transactions/uncategorized").await;
+    let ids: Vec<i64> = queue
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![visible_row]);
+
+    let p = c
+        .client
+        .post("/api/categorization-rules/preview")
+        .json(&json!({"matchType": "KEYWORD", "pattern": "carrefour"}))
+        .send()
+        .await
+        .json();
+    assert_eq!(p["matchCount"], 1);
+    assert_eq!(p["transactions"][0]["id"], visible_row);
+
+    let r = c
+        .client
+        .post("/api/categorization-rules")
+        .json(&json!({"matchType": "KEYWORD", "pattern": "carrefour", "categoryId": food}))
+        .send()
+        .await;
+    assert_eq!(r.status, 201);
+    let r = c
+        .client
+        .post("/api/categorization-rules/recategorize")
+        .send()
+        .await
+        .json();
+    assert_eq!(r, json!({"categorized": 1}));
+    let hidden_category: Option<i64> =
+        picsou::db::query_scalar("SELECT category_id FROM \"transaction\" WHERE id = $1")
+            .bind(hidden_row)
+            .fetch_one(&c.app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(hidden_category, None);
+}
+
+#[tokio::test]
+async fn recategorize_recomputes_stale_masked_card_merchant_labels() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+
+    let mut bakery = NewTransaction::new(
+        checking.id,
+        day("2026-01-05"),
+        "  CB BOULANGERIE X   FACT 300926\n123456******7",
+        d("-6.50"),
+    );
+    bakery.merchant_label = Some("7".to_owned());
+    let bakery_id = transactions::insert(&c.app.state.db, &bakery, epoch())
+        .await
+        .unwrap()
+        .id;
+
+    let mut market = NewTransaction::new(
+        checking.id,
+        day("2026-01-06"),
+        "  CB CARREFOUR MARKET   FACT 300926\n123456******7",
+        d("-42.00"),
+    );
+    market.merchant_label = Some("7".to_owned());
+    let market_id = transactions::insert(&c.app.state.db, &market, epoch())
+        .await
+        .unwrap()
+        .id;
+
+    let r = c
+        .client
+        .post("/api/categorization-rules/recategorize")
+        .send()
+        .await;
+    assert_eq!(r.status, 200);
+
+    for (id, label, has_brand) in [
+        (bakery_id, "Boulangerie X Fact", false),
+        (market_id, "Carrefour Market Fact", true),
+    ] {
+        let (stored_label, brand): (Option<String>, Option<i64>) = picsou::db::query_as(
+            "SELECT merchant_label, merchant_brand_id FROM \"transaction\" WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&c.app.state.db)
+        .await
+        .unwrap();
+        assert_eq!(stored_label.as_deref(), Some(label));
+        assert_eq!(brand.is_some(), has_brand, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn recurring_series_lifecycle_calendar_and_activity() {
+    let c = ctx().await;
+    let r = c.client.post("/api/recurring").json(&json!({"label": " Gym ", "expectedAmount": -29.999, "cadence": "MONTHLY", "nextDueDate": "2026-01-20"})).send().await;
+    assert_eq!(r.status, 201);
+    let s = r.json();
+    assert_eq!(
+        (
+            s["label"].clone(),
+            s["status"].clone(),
+            s["runtimeStatus"].clone()
+        ),
+        (json!("Gym"), json!("CONFIRMED"), json!("SCHEDULED"))
+    );
+    assert_eq!(num(&s["expectedAmount"]), "-29.999");
+    let id = s["id"].as_i64().unwrap();
+    let list = c.get("/api/recurring").await;
+    assert_eq!(num(&list[0]["expectedAmount"]), "-30.00");
+    assert_eq!(list[0]["runtimeStatus"], "DUE_SOON");
+
+    let cal = c.get("/api/recurring/calendar?horizonDays=60").await;
+    let dues: Vec<_> = cal
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["dueDate"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(dues, vec!["2026-01-20", "2026-02-20"]);
+
+    let card = c.account("Amex", AccountType::CreditCard).await;
+    picsou::db::query("UPDATE account SET payment_due_date = '2026-01-25', payment_due_amount = 120.5 WHERE id = $1").bind(card.id).execute(&c.app.state.db).await.unwrap();
+    let cal = c.get("/api/recurring/calendar").await;
+    assert_eq!(cal[1]["seriesId"], -card.id);
+    assert_eq!(cal[1]["creditCardPayment"], true);
+    assert_eq!(num(&cal[1]["expectedAmount"]), "-120.50000000");
+
+    let r = c
+        .client
+        .post(&format!("/api/recurring/{id}/ignore"))
+        .send()
+        .await;
+    assert_eq!(r.json()["status"], "IGNORED");
+    assert_eq!(c.get("/api/recurring?status=CONFIRMED").await, json!([]));
+    assert_eq!(
+        c.client
+            .get("/api/recurring?status=NOPE")
+            .send()
+            .await
+            .status,
+        400
+    );
+    assert_eq!(
+        c.client
+            .delete(&format!("/api/recurring/{id}"))
+            .send()
+            .await
+            .status,
+        204
+    );
+    let r = c
+        .client
+        .post(&format!("/api/recurring/{id}/confirm"))
+        .send()
+        .await;
+    assert_eq!(r.json()["detail"], "Recurring series not found");
+    let r = c
+        .client
+        .post("/api/recurring")
+        .json(&json!({"label": ""}))
+        .send()
+        .await;
+    assert_eq!(
+        r.json()["errors"],
+        json!({"label": "must not be blank", "expectedAmount": "must not be null", "cadence": "must not be null"})
+    );
+}
+
+#[tokio::test]
+async fn detection_auto_confirms_a_fixed_monthly_series_and_never_resurrects_an_ignored_one() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    for date in ["2025-10-05", "2025-11-05", "2025-12-05", "2026-01-05"] {
+        c.tx(&checking, date, "-15.99", "SPOTIFY", None).await;
+    }
+    for (date, amount) in [
+        ("2025-10-10", "-80"),
+        ("2025-11-10", "-100"),
+        ("2025-12-10", "-110"),
+        ("2026-01-10", "-95"),
+    ] {
+        c.tx(&checking, date, amount, "EDF", None).await;
+    }
+    c.tx(&checking, "2026-01-02", "-3", "Once", None).await;
+    let r = c.client.post("/api/recurring/detect").send().await.json();
+    assert_eq!(r, json!({"detected": 2}));
+    let list = c.get("/api/recurring").await;
+    let spotify = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["label"] == "SPOTIFY")
+        .unwrap();
+    assert_eq!(
+        (
+            spotify["status"].clone(),
+            spotify["autoConfirmed"].clone(),
+            spotify["cadence"].clone()
+        ),
+        (json!("CONFIRMED"), json!(true), json!("MONTHLY"))
+    );
+    assert_eq!(spotify["nextDueDate"], "2026-02-05");
+    assert_eq!(num(&spotify["confidence"]), "0.904");
+    let edf = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["label"] == "EDF")
+        .unwrap();
+    assert_eq!(
+        (edf["status"].clone(), edf["variable"].clone()),
+        (json!("SUGGESTED"), json!(true))
+    );
+
+    let feed = c.get("/api/recurring/activity").await;
+    assert_eq!(feed[0]["type"], "AUTO_CONFIRMED");
+    let id = spotify["id"].as_i64().unwrap();
+    let undone = c
+        .client
+        .post(&format!("/api/recurring/{id}/undo"))
+        .send()
+        .await
+        .json();
+    assert_eq!(
+        (undone["status"].clone(), undone["autoConfirmed"].clone()),
+        (json!("IGNORED"), json!(false))
+    );
+    let r = c.client.post("/api/recurring/detect").send().await.json();
+    assert_eq!(r, json!({"detected": 1}));
+    let linked: i64 = picsou::db::query_scalar(
+        "SELECT COUNT(*) FROM \"transaction\" WHERE recurring_series_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&c.app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(linked, 4);
+}
+
+#[tokio::test]
+async fn detection_falls_back_to_description_without_merchant_label_or_counterparty() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+
+    for (date, description) in [
+        ("2025-09-05", "PRLV SEPA NAVIGO 05/09/2025 1001"),
+        ("2025-10-05", "PRLV SEPA NAVIGO 05/10/2025 1002"),
+        ("2025-11-05", "PRLV SEPA NAVIGO 05/11/2025 1003"),
+        ("2025-12-05", "PRLV SEPA NAVIGO 05/12/2025 1004"),
+    ] {
+        let row = NewTransaction::new(checking.id, day(date), description, d("-86.40"));
+        transactions::insert(&c.app.state.db, &row, epoch())
+            .await
+            .unwrap();
+    }
+
+    for (date, description) in [
+        ("2025-10-12", "CB 12/10/2025 123456******7"),
+        ("2025-11-12", "CB 12/11/2025 123456******7"),
+        ("2025-12-12", "CB 12/12/2025 123456******7"),
+    ] {
+        let row = NewTransaction::new(checking.id, day(date), description, d("-12.00"));
+        transactions::insert(&c.app.state.db, &row, epoch())
+            .await
+            .unwrap();
+    }
+
+    let r = c.client.post("/api/recurring/detect").send().await.json();
+    assert_eq!(r, json!({"detected": 1}));
+
+    let list = c.get("/api/recurring").await;
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let navigo = &rows[0];
+    assert_eq!(navigo["label"], "Navigo");
+    assert!(navigo.get("counterparty").is_none());
+    assert_eq!(
+        (
+            navigo["status"].clone(),
+            navigo["autoConfirmed"].clone(),
+            navigo["cadence"].clone()
+        ),
+        (json!("CONFIRMED"), json!(true), json!("MONTHLY"))
+    );
+    assert_eq!(navigo["lastSeenDate"], "2025-12-05");
+    assert_eq!(navigo["nextDueDate"], "2026-01-05");
+    let id = navigo["id"].as_i64().unwrap();
+
+    let linked: i64 = picsou::db::query_scalar(
+        "SELECT COUNT(*) FROM \"transaction\" WHERE recurring_series_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&c.app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(linked, 4);
+
+    let mut enriched = NewTransaction::new(
+        checking.id,
+        day("2026-01-05"),
+        "NAVIGO PASS JANVIER",
+        d("-86.40"),
+    );
+    enriched.merchant_label = Some("Navigo".to_owned());
+    transactions::insert(&c.app.state.db, &enriched, epoch())
+        .await
+        .unwrap();
+
+    let r = c.client.post("/api/recurring/detect").send().await.json();
+    assert_eq!(r, json!({"detected": 1}));
+    let list = c.get("/api/recurring").await;
+    let rows = list.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], id);
+    assert_eq!(rows[0]["lastSeenDate"], "2026-01-05");
+    assert_eq!(rows[0]["nextDueDate"], "2026-02-05");
+    let linked: i64 = picsou::db::query_scalar(
+        "SELECT COUNT(*) FROM \"transaction\" WHERE recurring_series_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&c.app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(linked, 5);
+
+    let undone = c
+        .client
+        .post(&format!("/api/recurring/{id}/undo"))
+        .send()
+        .await
+        .json();
+    assert_eq!(
+        (undone["status"].clone(), undone["autoConfirmed"].clone()),
+        (json!("IGNORED"), json!(false))
+    );
+    let r = c.client.post("/api/recurring/detect").send().await.json();
+    assert_eq!(r, json!({"detected": 0}));
+
+    c.app.create_member("bob", "password-1234").await;
+    let bob = c.app.login("bob", "password-1234").await;
+    assert_eq!(bob.get("/api/recurring").send().await.json(), json!([]));
+}
+
+#[tokio::test]
+async fn recurring_label_matching_is_unicode_case_insensitive() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+
+    // Create a confirmed series with an uppercase accented initial.
+    let created = c
+        .client
+        .post("/api/recurring")
+        .json(&json!({"label": "Élodie", "expectedAmount": -25.00, "cadence": "MONTHLY", "nextDueDate": "2026-02-05"}))
+        .send()
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let series_id = created.json()["id"].as_i64().unwrap();
+
+    // Direct lookup with lowercase accented equivalent must find the exact same row on both PG and SQLite.
+    let by_label = picsou::budget::recurring::by_label(&c.app.state.db, c.member)
+        .await
+        .unwrap();
+    let found = by_label.get(&picsou::budget::recurring::label_key("élodie"));
+    assert_eq!(found.map(|s| s.id), Some(series_id));
+
+    // Detection on transactions with lowercase accented label updates the existing series instead of duplicating it.
+    for date in ["2025-10-05", "2025-11-05", "2025-12-05", "2026-01-05"] {
+        c.tx(&checking, date, "-25.00", "élodie", None).await;
+    }
+    let detected = c.client.post("/api/recurring/detect").send().await.json();
+    assert_eq!(detected, json!({"detected": 1}));
+
+    let list = c.get("/api/recurring").await;
+    let rows = list.as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected existing accented series to be reused, got: {rows:?}"
+    );
+    assert_eq!(rows[0]["id"], series_id);
+}
+
+#[tokio::test]
+async fn ai_job_needs_no_member_switch_and_abstains_until_a_provider_is_plugged() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let tx = c
+        .tx(&checking, "2026-01-02", "-12", "Mystery shop", None)
+        .await;
+    let idle = c.get("/api/transactions/categorize-ai/status").await;
+    assert_eq!(
+        idle,
+        json!({"running": false, "total": 0, "processed": 0, "applied": 0, "suggested": 0, "done": false})
+    );
+    let r = c
+        .client
+        .post("/api/transactions/categorize-ai")
+        .send()
+        .await;
+    // No switch to turn on: the request is the opt-in. Without a provider every call abstains.
+    assert_eq!(r.status, 202);
+    assert_eq!(r.json()["total"], 1);
+    let mut first = Value::Null;
+    for _ in 0..100 {
+        first = c.get("/api/transactions/categorize-ai/status").await;
+        if first["done"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        (
+            first["done"].clone(),
+            first["applied"].clone(),
+            first["suggested"].clone()
+        ),
+        (json!(true), json!(0), json!(0))
+    );
+    assert_eq!(c.get("/api/budget/settings").await["aiAvailable"], false);
+
+    struct Fixed;
+    #[async_trait::async_trait]
+    impl AiCategorizer for Fixed {
+        async fn max_concurrency(&self) -> usize {
+            2
+        }
+        async fn provider(&self) -> (String, Option<String>) {
+            ("test".into(), Some("m".into()))
+        }
+        async fn categorize(
+            &self,
+            _: &CategorizationInput,
+            _: &[CategoryOption],
+            _: &[Example],
+        ) -> CategorizationResult {
+            CategorizationResult {
+                suggestion: Some(CategorySuggestion {
+                    category_slug: "courses".into(),
+                    confidence: d("0.5"),
+                }),
+                ..CategorizationResult::empty("OK")
+            }
+        }
+    }
+    c.app.state.budget.ai.set(Arc::new(Fixed));
+    assert_eq!(c.get("/api/budget/settings").await["aiAvailable"], true);
+    c.client.put("/api/budget/settings").json(&json!({"cycleStartDay": 1, "aiMode": "AUTO_HIGH_CONFIDENCE", "aiConfidenceThreshold": 80})).send().await;
+    let r = c
+        .client
+        .post("/api/transactions/categorize-ai")
+        .send()
+        .await
+        .json();
+    assert_eq!(
+        (r["running"].clone(), r["total"].clone()),
+        (json!(true), json!(1))
+    );
+    let mut status = Value::Null;
+    for _ in 0..100 {
+        status = c.get("/api/transactions/categorize-ai/status").await;
+        if status["done"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        (
+            status["processed"].clone(),
+            status["suggested"].clone(),
+            status["applied"].clone()
+        ),
+        (json!(1), json!(1), json!(0))
+    );
+    let confidence: Option<i32> =
+        picsou::db::query_scalar("SELECT ai_confidence FROM \"transaction\" WHERE id = $1")
+            .bind(tx)
+            .fetch_one(&c.app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(confidence, Some(50));
+    let logs: i64 =
+        picsou::db::query_scalar("SELECT COUNT(*) FROM ai_call_log WHERE provider = 'test'")
+            .fetch_one(&c.app.state.db)
+            .await
+            .unwrap();
+    assert_eq!(logs, 1);
+}
+
+#[tokio::test]
+async fn logo_proxy_is_opt_in_cached_and_falls_back_to_404() {
+    let c = ctx().await;
+    let brand: (i64, String) = picsou::db::query_as("SELECT id, logo_domain FROM merchant_brand WHERE logo_domain IS NOT NULL ORDER BY id LIMIT 1")
+        .fetch_one(&c.app.state.db).await.unwrap();
+    let r = c
+        .client
+        .get(&format!("/api/merchants/{}/logo", brand.0))
+        .send()
+        .await;
+    assert_eq!((r.status.as_u16(), r.body.len()), (404, 0));
+
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path(format!("/ip3/{}.ico", brand.1)))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_raw(vec![1u8, 2, 3], "image/x-icon"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    c.app
+        .state
+        .budget
+        .logos
+        .set(Arc::new(DuckDuckGo::new(&server.uri())));
+    c.client
+        .put("/api/budget/settings")
+        .json(&json!({"cycleStartDay": 1, "logoFetchEnabled": true, "aiMode": "SUGGEST"}))
+        .send()
+        .await;
+    for _ in 0..2 {
+        let r = c
+            .client
+            .get(&format!("/api/merchants/{}/logo", brand.0))
+            .send()
+            .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("content-type"), Some("image/x-icon"));
+        assert_eq!(r.header("cache-control"), Some("max-age=86400, private"));
+        assert_eq!(r.body, vec![1u8, 2, 3]);
+    }
+    assert_eq!(
+        c.client
+            .get("/api/merchants/999999/logo")
+            .send()
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn refs_handles_soft_deleted_account_without_panicking() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    c.tx(&checking, "2026-01-05", "-15", "Coffee", None).await;
+    let rows = picsou::budget::repo::member_between(
+        &c.app.state.db,
+        c.member,
+        day("2026-01-01"),
+        day("2026-01-31"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    picsou::db::query("UPDATE account SET deleted_at = $2 WHERE id = $1")
+        .bind(checking.id)
+        .bind(c.app.state.clock.now())
+        .execute(&c.app.state.db)
+        .await
+        .unwrap();
+    let refs = picsou::budget::repo::Refs::load(&c.app.state.db, &rows)
+        .await
+        .unwrap();
+    assert!(refs.account(&rows[0]).is_none());
+    assert!(refs.response(&rows[0]).is_none());
+}
+
+#[tokio::test]
+async fn logo_fetch_aborts_streaming_body_past_size_cap() {
+    use picsou::budget::logos::LogoSource;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut req = [0u8; 2048];
+        let _ = socket.read(&mut req).await;
+        let _ = socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: image/png\r\n\r\n",
+            )
+            .await;
+        let payload = vec![0xABu8; 64 * 1024];
+        let header = format!("{:x}\r\n", payload.len());
+        // Send 1152 KiB (> 1 MiB cap) and hold the stream open without a terminating 0 chunk.
+        for _ in 0..18 {
+            if socket.write_all(header.as_bytes()).await.is_err()
+                || socket.write_all(&payload).await.is_err()
+                || socket.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+        }
+        let _ = socket.flush().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+
+    let ddg = DuckDuckGo::new(&format!("http://{addr}"));
+    let result = tokio::time::timeout(Duration::from_secs(2), ddg.fetch("example.com"))
+        .await
+        .expect("logo fetch must abort once the 1 MiB cap is exceeded instead of waiting for EOF");
+    assert!(result.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn ai_job_does_not_copy_failed_leader_error_to_same_chunk_duplicates() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let tx1 = c
+        .tx(&checking, "2026-01-02", "-8.50", "Boulangerie Martin", None)
+        .await;
+    let tx2 = c
+        .tx(
+            &checking,
+            "2026-01-03",
+            "-11.00",
+            "Boulangerie Martin",
+            None,
+        )
+        .await;
+
+    struct FailFirst {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl AiCategorizer for FailFirst {
+        async fn max_concurrency(&self) -> usize {
+            4
+        }
+        async fn provider(&self) -> (String, Option<String>) {
+            ("flaky".into(), Some("m".into()))
+        }
+        async fn categorize(
+            &self,
+            _: &CategorizationInput,
+            _: &[CategoryOption],
+            _: &[Example],
+        ) -> CategorizationResult {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                CategorizationResult {
+                    error: Some("temporary provider error".into()),
+                    ..CategorizationResult::empty("ERROR")
+                }
+            } else {
+                CategorizationResult {
+                    suggestion: Some(CategorySuggestion {
+                        category_slug: "courses".into(),
+                        confidence: d("0.95"),
+                    }),
+                    ..CategorizationResult::empty("OK")
+                }
+            }
+        }
+    }
+
+    c.app.state.budget.ai.set(Arc::new(FailFirst {
+        calls: AtomicUsize::new(0),
+    }));
+    c.client
+        .put("/api/budget/settings")
+        .json(&json!({
+            "cycleStartDay": 1,
+            "aiCategorizationEnabled": true,
+            "aiMode": "AUTO_HIGH_CONFIDENCE",
+            "aiConfidenceThreshold": 80
+        }))
+        .send()
+        .await;
+
+    let started = c
+        .client
+        .post("/api/transactions/categorize-ai")
+        .send()
+        .await
+        .json();
+    assert_eq!(started["total"], 2);
+
+    let mut status = Value::Null;
+    for _ in 0..100 {
+        status = c.get("/api/transactions/categorize-ai/status").await;
+        if status["done"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(status["processed"], 2);
+    assert_eq!(
+        status["applied"], 1,
+        "same-chunk duplicate must not inherit the leader's ERROR: {status}"
+    );
+
+    let logs: Vec<(i64, String, Option<String>, bool)> = picsou::db::query_as(
+        "SELECT transaction_id, status, error, applied FROM ai_call_log \
+         WHERE provider = 'flaky' ORDER BY id",
+    )
+    .fetch_all(&c.app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(logs.len(), 2, "{logs:?}");
+    assert_eq!(logs[0].0, tx2);
+    assert_eq!(logs[0].1, "ERROR");
+    assert_eq!(logs[1].0, tx1);
+    assert_eq!(logs[1].1, "OK");
+    assert!(logs[1].2.is_none());
+    assert!(logs[1].3);
+}
+
+#[tokio::test]
+async fn envelopes_list_batches_multiple_rollups_leaves_and_empty_budgets() {
+    let c = ctx().await;
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let food = c.category("Food", "EXPENSE", None).await;
+    let snacks = c.category("Snacks", "EXPENSE", Some(food)).await;
+    let transport = c.category("Transport", "EXPENSE", None).await;
+    let unused = c.category("Unused", "EXPENSE", None).await;
+
+    for (cat, limit) in [(food, 400.0), (transport, 100.0), (unused, 50.0)] {
+        let r = c
+            .client
+            .post("/api/budgets")
+            .json(&json!({"categoryId": cat, "monthlyLimit": limit}))
+            .send()
+            .await;
+        assert_eq!(r.status, 201);
+    }
+
+    c.tx(&checking, "2026-01-05", "-120.50", "Market", Some(food))
+        .await;
+    c.tx(&checking, "2026-01-06", "-30.00", "Chips", Some(snacks))
+        .await;
+    c.tx(&checking, "2026-01-07", "-25.00", "Metro", Some(transport))
+        .await;
+
+    let list = c.get("/api/budgets").await;
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 3);
+    assert_eq!(
+        (
+            arr[0]["categoryId"].as_i64(),
+            arr[0]["rollup"].as_bool(),
+            num(&arr[0]["spent"])
+        ),
+        (Some(food), Some(true), "150.50000000".into())
+    );
+    assert_eq!(
+        (
+            arr[1]["categoryId"].as_i64(),
+            arr[1]["rollup"].as_bool(),
+            num(&arr[1]["spent"])
+        ),
+        (Some(transport), Some(false), "25.00000000".into())
+    );
+    assert_eq!(
+        (
+            arr[2]["categoryId"].as_i64(),
+            arr[2]["rollup"].as_bool(),
+            num(&arr[2]["spent"])
+        ),
+        (Some(unused), Some(false), "0".into())
+    );
+}
+
+#[tokio::test]
+async fn envelopes_and_cashflow_convert_foreign_currency_transactions_to_euros() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let yahoo = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v8/finance/chart/USDEUR=X"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "chart": {"result": [{
+                "meta": {"currency": "EUR", "regularMarketPrice": 0.9},
+                "timestamp": [1768471200],
+                "indicators": {"quote": [{"close": [0.9]}]}
+            }], "error": null}
+        })))
+        .mount(&yahoo)
+        .await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("YAHOO_FINANCE_BASE_URL", yahoo.uri())
+        .spawn()
+        .await;
+    let (_, member) = app.create_member("alice", "password-1234").await;
+    let client = app.login("alice", "password-1234").await;
+    let c = Ctx {
+        app,
+        member,
+        client,
+    };
+
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let food = c.category("Food", "EXPENSE", None).await;
+    let r = c
+        .client
+        .post("/api/budgets")
+        .json(&json!({"categoryId": food, "monthlyLimit": 400.0}))
+        .send()
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+
+    c.tx(&checking, "2026-01-05", "-100", "Shop", Some(food))
+        .await;
+    let mut usd = NewTransaction::new(checking.id, day("2026-01-06"), "Diner", d("-100"));
+    usd.counterparty = Some("Diner".to_owned());
+    usd.category_id = Some(food);
+    usd.native_currency = "USD".to_owned();
+    transactions::insert(&c.app.state.db, &usd, epoch())
+        .await
+        .unwrap();
+
+    // 100 EUR + 100 USD at 0.90 = 190 EUR, not 200.
+    let b = &c.get("/api/budgets").await[0];
+    assert_eq!(d(&num(&b["spent"])), d("190"));
+
+    // Two USD 0.04 charges each round to EUR 0.04. A combined conversion would lose a cent.
+    usd.amount = d("-0.04");
+    for _ in 0..2 {
+        transactions::insert(&c.app.state.db, &usd, epoch())
+            .await
+            .unwrap();
+    }
+    for path in ["/api/cashflow", "/api/cashflow/flow"] {
+        assert_eq!(
+            d(&num(&c.get(path).await["expense"])),
+            d("190.08"),
+            "{path}"
+        );
+    }
+    let spending = c.get("/api/spending/by-category").await;
+    assert_eq!(d(&num(&spending["totalExpense"])), d("190.08"));
+}
+
+#[tokio::test]
+async fn concurrent_first_reads_seed_the_default_categories_once() {
+    let app = TestApp::with_admin().await;
+    let (_, member) = app.create_member("alice", "password-1234").await;
+    let db = &app.state.db;
+    let (a, b) = tokio::join!(
+        picsou::ledger::categorize::ensure_seeded(db, member, epoch()),
+        picsou::ledger::categorize::ensure_seeded(db, member, epoch()),
+    );
+    a.unwrap();
+    b.unwrap();
+    let (rows, slugs): (i64, i64) = picsou::db::query_as(
+        "SELECT COUNT(*), COUNT(DISTINCT slug) FROM category WHERE member_id = $1",
+    )
+    .bind(member)
+    .fetch_one(db)
+    .await
+    .unwrap();
+    assert!(rows > 0);
+    assert_eq!(rows, slugs, "each default category exists once");
+    // A seeded member is answered without opening a write transaction.
+    picsou::ledger::categorize::ensure_seeded(db, member, epoch())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn forward_fill_reads_only_the_asked_accounts() {
+    let c = ctx().await;
+    let a = c.account("A", AccountType::Checking).await;
+    let b = c.account("B", AccountType::Checking).await;
+    for (id, bal) in [(a.id, "10"), (b.id, "20")] {
+        picsou::db::query(
+            "INSERT INTO balance_snapshot (account_id, date, balance, invested_amount, created_at, source) \
+             VALUES ($1, $2, $3, $3, now(), 'DERIVED')",
+        )
+        .bind(id)
+        .bind(day("2026-01-02"))
+        .bind(d(bal))
+        .execute(&c.app.state.db)
+        .await
+        .unwrap();
+    }
+    let from = day("2026-01-01");
+    let only_a = picsou::ledger::snapshots::forward_fill_data(&c.app.state.db, from, Some(&[a.id]))
+        .await
+        .unwrap();
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(only_a[0].account_id, a.id);
+    let none = picsou::ledger::snapshots::forward_fill_data(&c.app.state.db, from, Some(&[]))
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+    let all = picsou::ledger::snapshots::forward_fill_data(&c.app.state.db, from, None)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+}
+
+#[tokio::test]
+async fn trade_republic_trades_flow_as_investments_and_stay_out_of_spending() {
+    let c = ctx().await;
+    let upload_csv = |path: String, csv: String| {
+        let client = c.client.clone();
+        async move {
+            let body = format!(
+                "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"export.csv\"\r\nContent-Type: text/csv\r\n\r\n{csv}\r\n--XyZ--\r\n"
+            );
+            let r = client
+                .post(&path)
+                .body("multipart/form-data; boundary=XyZ", body)
+                .send()
+                .await;
+            assert_eq!(r.status, 200, "{path}: {}", r.text());
+            r.json()
+        }
+    };
+
+    let accounts = upload_csv(
+        "/api/tr/import".to_owned(),
+        "TR Cash,CHECKING,1000\nTR PEA,PEA,500\nTR Titres,COMPTE_TITRES,500".to_owned(),
+    )
+    .await;
+    let tr_cash = accounts[0]["id"].as_i64().unwrap();
+    let tr_pea = accounts[1]["id"].as_i64().unwrap();
+    let tr_cto = accounts[2]["id"].as_i64().unwrap();
+
+    let header = "datetime,date,account_type,category,type,asset_class,name,symbol,shares,price,amount,fee,tax,currency,original_amount,original_currency,fx_rate,description,transaction_id";
+    let csv = [
+        header,
+        "2026-01-02T10:00:00Z,2026-01-02,DEFAULT,CASH,DEPOSIT,,,,,,2000.00,0,0,EUR,,,,Salary,tr-sal",
+        "2026-01-03T10:00:00Z,2026-01-03,DEFAULT,CASH,CARD_PAYMENT,,,,,,-200.00,0,0,EUR,,,,Groceries,tr-card",
+        "2026-01-05T10:00:00Z,2026-01-05,PEA,TRADING,BUY,ETF,World ETF,CW8,3,100,-300.00,0,0,EUR,,,,,tr-buy",
+        "2026-01-06T10:00:00Z,2026-01-06,DEFAULT,TRADING,SELL,STOCK,Acme Corp,ACM,1,100,100.00,0,0,EUR,,,,,tr-sell",
+    ]
+    .join("\n");
+    let imported = upload_csv(
+        format!("/api/tr/accounts/{tr_cash}/transactions/import-csv"),
+        csv,
+    )
+    .await;
+    assert_eq!(
+        imported,
+        json!({ "inserted": 6, "skipped": 0, "nonEur": 0 })
+    );
+
+    // Cashflow excludes both the BUY cash leg and the SELL cash leg.
+    let cf = c.get("/api/cashflow").await;
+    assert_eq!(d(&num(&cf["income"])), d("2000"));
+    assert_eq!(d(&num(&cf["expense"])), d("200"));
+    assert_eq!(d(&num(&cf["net"])), d("1800"));
+
+    // Spending breakdown counts only real expenses, never securities purchases.
+    let spending = c.get("/api/spending/by-category").await;
+    assert_eq!(d(&num(&spending["totalExpense"])), d("200"));
+    assert_eq!(spending["categories"].as_array().unwrap().len(), 1);
+
+    // Sankey flow maps BUY -> SAVINGS on TR PEA, SELL -> WITHDRAWAL on TR Titres, and cancels transfers.
+    let flow = c.get("/api/cashflow/flow").await;
+    assert_eq!(d(&num(&flow["income"])), d("2000"));
+    assert_eq!(d(&num(&flow["expense"])), d("200"));
+    assert_eq!(d(&num(&flow["net"])), d("1800"));
+    assert_eq!(d(&num(&flow["saved"])), d("300"));
+    assert_eq!(d(&num(&flow["withdrawn"])), d("100"));
+    assert_eq!(d(&num(&flow["transferredOut"])), d("0"));
+    assert_eq!(d(&num(&flow["transferredIn"])), d("0"));
+
+    let nodes = flow["nodes"].as_array().unwrap();
+    let pea_node = nodes
+        .iter()
+        .find(|n| n["key"] == format!("acct:{tr_pea}"))
+        .expect("TR PEA savings node");
+    assert_eq!(pea_node["type"], "SAVINGS");
+    assert_eq!(pea_node["assetClass"], "INVESTMENT");
+    let cto_node = nodes
+        .iter()
+        .find(|n| n["key"] == format!("acct:{tr_cto}"))
+        .expect("TR Titres withdrawal node");
+    assert_eq!(cto_node["type"], "WITHDRAWAL");
+    assert_eq!(cto_node["assetClass"], "INVESTMENT");
+    assert!(
+        !nodes
+            .iter()
+            .any(|n| n["type"] == "TRANSFER_OUT" || n["type"] == "TRANSFER_IN"),
+        "paired TR trade legs must cancel out in external transfers: {nodes:?}"
+    );
+    let unspent_link = flow["links"].as_array().unwrap().last().unwrap();
+    assert_eq!(d(&num(&unspent_link["value"])), d("1600"));
+
+    // Allocation still records the positive investment contribution on TR PEA.
+    let alloc = c.get("/api/allocation").await;
+    assert_eq!(d(&num(&alloc["totalContributions"])), d("300"));
+    let contribs = alloc["contributions"].as_array().unwrap();
+    assert_eq!(contribs.len(), 1);
+    assert_eq!(contribs[0]["accountId"], tr_pea);
+    assert_eq!(contribs[0]["assetClass"], "INVESTMENT");
+    assert_eq!(d(&num(&contribs[0]["amount"])), d("300"));
+
+    // Safety net: if a member manually reclassifies a `_cash` leg as EXPENSE, its mirrored `_inv`
+    // leg is consumed so the Sankey neither double-counts it as SAVINGS nor invents TRANSFER_OUT.
+    let manual_csv = [
+        header,
+        "2026-01-10T10:00:00Z,2026-01-10,PEA,TRADING,BUY,ETF,World ETF,CW8,1,150,-150.00,0,0,EUR,,,,,tr-manual",
+    ]
+    .join("\n");
+    let imported_manual = upload_csv(
+        format!("/api/tr/accounts/{tr_cash}/transactions/import-csv"),
+        manual_csv,
+    )
+    .await;
+    assert_eq!(
+        imported_manual,
+        json!({ "inserted": 2, "skipped": 0, "nonEur": 0 })
+    );
+    let custom_expense = c.category("Custom Expense", "EXPENSE", None).await;
+    let manual_cash_id: i64 = picsou::db::query_scalar(
+        "SELECT id FROM \"transaction\" WHERE external_id = 'tr-manual_cash'",
+    )
+    .fetch_one(&c.app.state.db)
+    .await
+    .unwrap();
+    let reclass = c
+        .client
+        .put(&format!("/api/transactions/{manual_cash_id}/category"))
+        .json(&json!({ "categoryId": custom_expense }))
+        .send()
+        .await;
+    assert_eq!(reclass.status, 204, "{}", reclass.text());
+
+    let flow_after = c.get("/api/cashflow/flow").await;
+    assert_eq!(d(&num(&flow_after["expense"])), d("350"));
+    assert_eq!(d(&num(&flow_after["saved"])), d("300"));
+    assert_eq!(d(&num(&flow_after["withdrawn"])), d("100"));
+    assert_eq!(d(&num(&flow_after["transferredOut"])), d("0"));
+    assert_eq!(d(&num(&flow_after["transferredIn"])), d("0"));
+    let unspent_after = flow_after["links"].as_array().unwrap().last().unwrap();
+    assert_eq!(d(&num(&unspent_after["value"])), d("1450"));
+}

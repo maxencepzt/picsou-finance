@@ -127,10 +127,14 @@ Per-quinzaine formula:
 interest_k = effective_capital_k × net_annual_rate_pct / 2400
 ```
 
-`effective_capital_k = starting_capital + Σ deposits[Q0…Q(k−1)] − Σ withdrawals[Q0…Qk]`
+`effective_capital_k = max(0, starting_capital + Σ deposits[Q0…Q(k−1)] − Σ withdrawals[Q0…Qk])`
 
 (Deposits from quinzaine *k* earn starting from *k+1*; withdrawals in quinzaine *k* reduce capital
-*immediately* from the start of *k*.)
+*immediately* from the start of *k*; interest-bearing capital per quinzaine is floored at zero so a
+withdrawal preceding a deferred deposit or an overdrawn balance never accrues negative interest.
+Within the current quinzaine, only movements dated on or before `asOf` are included, and remaining
+quinzaines after `asOf` are extrapolated using the floored capital that includes every movement
+dated on or before `asOf` — including deposits made in the current quinzaine.)
 
 **Starting capital** is resolved in order of preference:
 1. Earliest `BalanceSnapshot` found within the current year, minus the net transaction flows booked
@@ -252,20 +256,20 @@ silently).
 ### Key files
 
 **Backend:**
-- `controller/SavingsController.java` — REST entry points
-- `service/SavingsService.java` — orchestration (config lifecycle, suggestion filter, projection delegation)
-- `service/SavingsInterestService.java` — quinzaine interest engine (read-only)
-- `service/SavingsBookDetector.java` — detector interface
-- `service/NameBasedSavingsBookDetector.java` — name-pattern implementation
-- `service/RegulatedRates.java` — official rate constants (LIVRET_A, LDDS, LEP)
-- `model/SavingsInterestConfig.java` — JPA entity
-- `model/SavingsProduct.java` — product enum
-- `model/RateBasis.java` — GROSS / NET enum
-- `dto/SavingsInterestProjection.java` — projection response record
-- `dto/SavingsConfigDto.java` — config request/response record
-- `dto/SavingsSuggestionResponse.java` — suggestion list item
-- `dto/SavingsBookSuggestion.java` — internal suggestion from the detector
-- `db/migration/V44__savings_interest_config.sql` — schema migration
+- `backend-rs/src/wealth/savings/mod.rs` — REST entry points
+- `backend-rs/src/wealth/savings/mod.rs` — orchestration (config lifecycle, suggestion filter, projection delegation)
+- `backend-rs/src/wealth/savings/` — quinzaine interest engine (read-only)
+- `SavingsBookDetector.java` — detector interface
+- `backend-rs/src/wealth/savings/detector.rs` — name-pattern implementation
+- `backend-rs/src/wealth/savings/model.rs` — official rate constants (LIVRET_A, LDDS, LEP)
+- `SavingsInterestConfig.java` — JPA entity
+- `backend-rs/src/wealth/savings/model.rs` — product enum
+- `backend-rs/src/wealth/savings/model.rs` — GROSS / NET enum
+- `backend-rs/src/wealth/savings/interest.rs` — projection response record
+- `backend-rs/src/accounts/dto.rs` — config request/response record
+- `backend-rs/src/wealth/savings/mod.rs` — suggestion list item
+- `SavingsBookSuggestion.java` — internal suggestion from the detector
+- `backend-rs/migrations/V44__savings_interest_config.sql` — schema migration
 
 **Frontend:**
 - `frontend/src/features/savings/api.ts` — Axios wrappers

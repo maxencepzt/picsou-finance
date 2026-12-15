@@ -60,6 +60,7 @@ a second highlight, `::highlight(privacy-mask)`, kept current by a `MutationObse
 - `frontend/src/lib/privacy-dial.ts` — the dial animation and the grey tint of the masks
 - `frontend/src/lib/money.ts` — the masks, `makeMoneyFormatter`, and the private currency format
 - `frontend/src/hooks/use-money.ts` — `useMoney()`, the only public way to format an amount
+  (an amount given without a currency is formatted in the store's `referenceCurrency`)
 - `frontend/src/components/shared/CurrencyDisplay.tsx` — the default path, plus the `publicQuote` opt-out
 - `frontend/src/components/shared/MoneyChartTooltip.tsx` — for charts that relied on the shadcn default
 - `frontend/src/stores/app-store.ts` — `hideAmounts`, `toggleHideAmounts`, `setHideAmounts`
@@ -140,7 +141,7 @@ Placeholders in the goal calendar *are* masked: they are display-only, unlike a 
   renders whatever formatter the chart handed it. Proves both that the scale is masked and that a
   toggle reaches it
 - `money-guard.test.ts` — seven lexical rules over the source tree (raw formatter allowlist, no
-  hand-built currency or compact format, no `€` in JSX, every `<YAxis>` passes `tickFormatter={money.tick}`,
+  hand-built currency or compact format, no `€` in JSX, every `<YAxis>` passes `tickFormatter={money.tick}` or a `fittedTickFormatter(ticks, money)`,
   every `<ChartTooltipContent>` passes a `formatter`, no amount-shaped identifier printed bare).
   Percent charts are exempt from the `<YAxis>` and `<ChartTooltipContent>` rules:
   `AllocationTrajectory.tsx`.

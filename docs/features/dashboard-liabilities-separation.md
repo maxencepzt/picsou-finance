@@ -1,6 +1,6 @@
 # Feature: Dashboard — Liabilities separated from portfolio performance
 
-> Last updated: 2026-07-12
+> Last updated: 2026-11-26
 
 ## Context
 
@@ -22,6 +22,12 @@ data-model change — but the dashboard now separates four readings: **assets**,
   **debt-neutral**: the sum over non-LOAN accounts of `(value − invested)`.
   Loans contribute exactly 0 — never `−balance`. A loan-only selection has
   `pnl = 0`.
+- An insurer contract without a known cost basis (`providers::is_insurer_contract`) is left out
+  of `invested` and `pnl` and listed in `excludedAccountIds`; its value stays in `total`. The
+  P&L is absent only when no other holding of the selection is measured (#1198).
+- The MCP `get_profit_and_loss` tool without `accountIds` selects the member's accounts that hold
+  positions, as the dashboard's P&L does (`hasHoldings`), not every account: with checking,
+  savings and loans in the selection, `total` was the net worth (#1198).
 - `rangePnl` is **pure portfolio performance**: computed only over holdings
   whose price is known on BOTH sides of the range (live via
   `PriceService.getPriceEur` and at `fromDate` via `price_snapshot`). Cash,
@@ -36,9 +42,11 @@ data-model change — but the dashboard now separates four readings: **assets**,
 - The dashboard chart card is titled by wealth mode
   (`dashboard.evolution.net|gross|financial` — "Net worth evolution" etc.), not
   "Gain / Loss": the curve plots wealth, not performance.
-- The chart tooltip's gain/loss row reads the backend `pnl` field of each
-  `NetWorthPoint` instead of recomputing `total − invested` client-side. Intraday
-  points carry no `pnl` → the row is omitted on the 24H range.
+- The chart tooltip's performance row reads the backend `pnl` field of each
+  `NetWorthPoint` instead of recomputing `total − invested` client-side, and
+  displays only the signed, color-coded amount without a visible "Gain / Loss"
+  label (keeping `dashboard.portfolioPerformance` as screen-reader-only text).
+  Intraday points carry no `pnl` → the row is omitted on the 24H range.
 - `LiabilitiesCard` renders `data.liabilities` — each loan's name, outstanding
   amount in red, and its **repayment progress**: a `percentPaid` bar plus the
   monthly payment when the loan's `Debt` row supplies them, or an "unconfigured"
@@ -49,10 +57,10 @@ data-model change — but the dashboard now separates four readings: **assets**,
 
 ### Key files
 
-- `backend/src/main/java/com/picsou/service/HistoryService.java` —
+- `HistoryService.java` —
   `buildHistory` (per-date `aggPnl` accumulator + live point `livePnl`),
   `buildPnl` (`liveNonLoanValue`, matched-holdings `rangePnl`)
-- `backend/src/main/java/com/picsou/service/DashboardService.java` —
+- `backend-rs/src/accounts/dashboard.rs` —
   `buildDistribution(accounts, divisor, …)` with per-side divisors; loan rows
   are then enriched into `LiabilityEntry(monthlyPayment, percentPaid)` via
   `DebtRepository` + `LoanAmortizationService`, and `totalMonthlyPayment` is summed

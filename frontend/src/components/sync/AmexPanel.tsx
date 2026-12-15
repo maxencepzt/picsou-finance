@@ -1,7 +1,10 @@
+import { useMemo } from "react"
 import { CreditCard } from "lucide-react"
 import { useTranslation } from "react-i18next"
 import { SidecarSessionPanel } from "@/components/sync/SidecarSessionPanel"
+import { amexApi } from "@/features/sync/api"
 import { useRecoverAmexHistory } from "@/features/sync/hooks"
+import { remoteViewport } from "@/components/sync/remote-browser-viewport"
 
 interface AmexPanelProps {
   onConnected?: () => void
@@ -10,21 +13,22 @@ interface AmexPanelProps {
 export function AmexPanel({ onConnected }: AmexPanelProps = {}) {
   const { t } = useTranslation()
   const recovery = useRecoverAmexHistory()
+  const webview = useMemo(
+    () => ({
+      start: () => amexApi.startWebview(remoteViewport()),
+      getStatus: (processId: string) => amexApi.getWebviewStatus(processId),
+      cancel: (processId: string) => amexApi.cancelWebview(processId),
+    }),
+    [],
+  )
   return (
     <SidecarSessionPanel
       provider="amex"
       translationPrefix="sync.amex"
       fieldIdPrefix="amex"
       loginIcon={CreditCard}
-      extraField={{
-        id: "method",
-        label: t("sync.amex.otpMethod"),
-        defaultValue: "sms",
-        options: [
-          { value: "sms", label: t("sync.amex.otpMethodSms") },
-          { value: "email", label: t("sync.amex.otpMethodEmail") },
-        ],
-      }}
+      webview={webview}
+      remoteViewPath="/api/amex/webview/view"
       onConnected={onConnected}
       recoveryAction={{
         label: t("sync.amex.recoverHistory"),

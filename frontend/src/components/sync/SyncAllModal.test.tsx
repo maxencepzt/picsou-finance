@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -48,13 +48,13 @@ const TR_ACCOUNT = {
 }
 
 /** Routes every GET the modal's status hooks fire; TR session is inactive. */
-function mockStatusEndpoints() {
+function mockStatusEndpoints(exchanges: unknown[] = []) {
   apiGet.mockImplementation((url: string) => {
     switch (url) {
       case '/sync/status':
-        return Promise.resolve({ data: [] })
+        return Promise.resolve({ data: banksFixture })
       case '/crypto/exchange/status':
-        return Promise.resolve({ data: [] })
+        return Promise.resolve({ data: exchanges })
       case '/crypto/wallet':
         return Promise.resolve({ data: [] })
       case '/tr/status':
@@ -75,6 +75,10 @@ function mockStatusEndpoints() {
         return Promise.resolve({ data: simplefinStatus })
       case '/wise/status':
         return Promise.resolve({ data: wiseStatus })
+      case '/yomoni/status':
+        return Promise.resolve({ data: yomoniStatus })
+      case '/premiere-brique/status':
+        return Promise.resolve({ data: premiereBriqueStatus })
       case '/amex/status':
         return Promise.resolve({ data: amexStatus })
       case '/caisse-epargne/status':
@@ -108,6 +112,9 @@ function mockStatusEndpoints() {
 }
 
 /** Overridden per test to drive the session-provider rows. */
+let banksFixture: unknown[] = []
+let yomoniStatus: Record<string, unknown>
+let premiereBriqueStatus: Record<string, unknown>
 let amundiStatus: Record<string, unknown>
 let simplefinStatus: Record<string, unknown>
 let wiseStatus: Record<string, unknown>
@@ -197,7 +204,7 @@ const CMES_ACCOUNT = {
   provider: 'Crédit Mutuel Épargne Salariale',
 }
 
-/** An account created by the CIC (livrets) sidecar (`CicSyncService.PROVIDER`). */
+/** An account created by the CIC / Crédit Mutuel (livrets) sidecar (`CicSyncService.PROVIDER`). */
 const CIC_ACCOUNT = {
   ...TR_ACCOUNT,
   id: 7,
@@ -227,6 +234,9 @@ const SCPI_ACCOUNT = {
 
 /** Resets the per-test fixtures to "only Trade Republic exists". */
 function resetFixtures() {
+  banksFixture = []
+  yomoniStatus = { connected: false, status: null, lastSyncedAt: null }
+  premiereBriqueStatus = AMUNDI_INACTIVE
   amundiStatus = AMUNDI_INACTIVE
   simplefinStatus = SIMPLEFIN_DISCONNECTED
   wiseStatus = SIMPLEFIN_DISCONNECTED
@@ -257,16 +267,23 @@ function makeClient() {
 
 const REVOLUT_ACCOUNT = { ...TR_ACCOUNT, id: 3, name: 'Revolut Main', type: 'CHECKING', provider: 'Revolut' }
 
-function renderModal(onOpenChange: (open: boolean) => void = () => {}) {
+function renderModal(
+  onOpenChange: (open: boolean) => void = () => {},
+  onActiveSyncChange?: (active: boolean) => void,
+) {
+  const client = makeClient()
   function Wrapper({ children }: { children: ReactNode }) {
     return (
-      <QueryClientProvider client={makeClient()}>
+      <QueryClientProvider client={client}>
         <TooltipProvider>{children}</TooltipProvider>
       </QueryClientProvider>
     )
   }
 
-  render(<SyncAllModal open onOpenChange={onOpenChange} />, { wrapper: Wrapper })
+  return render(
+    <SyncAllModal open onOpenChange={onOpenChange} onActiveSyncChange={onActiveSyncChange} />,
+    { wrapper: Wrapper },
+  )
 }
 
 /** Opens the TR inline auth form and fills phone + PIN. */
@@ -476,6 +493,70 @@ describe('SyncAllModal session providers', () => {
 
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=wise'))
     expect(apiPost).not.toHaveBeenCalledWith('/wise/sync')
+  })
+
+  it('syncs a connected Yomoni row', async () => {
+    yomoniStatus = { connected: true, status: 'CONNECTED', lastSyncedAt: '2026-12-06T08:00:00Z' }
+    apiPost.mockResolvedValue({ data: { contracts: 1 } })
+    renderModal()
+    const row = (await screen.findByText('Yomoni')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/yomoni/sync'))
+  })
+
+  it('sends a Yomoni row requiring re-authentication to its tab instead of retrying it', async () => {
+    yomoniStatus = { connected: true, status: 'REAUTH_REQUIRED', lastSyncedAt: '2026-12-06T08:00:00Z' }
+    renderModal()
+    const row = (await screen.findByText('Yomoni')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button'))
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=yomoni'))
+    expect(apiPost).not.toHaveBeenCalledWith('/yomoni/sync')
+  })
+
+  it('lists and syncs a live La Première Brique session', async () => {
+    premiereBriqueStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
+    apiPost.mockResolvedValue({ data: premiereBriqueStatus })
+    renderModal()
+    const row = (await screen.findByText('La Première Brique')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/premiere-brique/sync'))
+    expect(navigate).not.toHaveBeenCalled()
+  })
+
+  it('stays active while a server-side sync job runs so its completion still refreshes the views', async () => {
+    corumStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'RUNNING', lastSyncCompletedAt: '2026-08-10T08:00:00Z' }
+    const onActiveSyncChange = vi.fn()
+    renderModal(vi.fn(), onActiveSyncChange)
+
+    await screen.findByText('CORUM')
+    await waitFor(() => expect(onActiveSyncChange).toHaveBeenLastCalledWith(true))
+  })
+
+  it('dates a row by its last successful import, not by a later failed attempt', async () => {
+    amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'FAILED',
+      lastSuccessfulSyncAt: '2026-08-09T08:00:00Z', lastSyncCompletedAt: '2026-08-10T08:00:00Z',
+      lastSyncError: 'PORTFOLIO_INCOMPLETE' }
+    renderModal()
+    const row = (await screen.findByText('Amundi')).closest('li') as HTMLElement
+    expect(within(row).getByText('sync.all.lastSyncAgo')).toBeInTheDocument()
+  })
+
+  it('never promotes a failed first attempt to a successful sync', async () => {
+    amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'FAILED',
+      lastSyncCompletedAt: '2026-08-10T08:00:00Z', lastSyncError: 'UPSTREAM_UNAVAILABLE' }
+    renderModal()
+    const row = (await screen.findByText('Amundi')).closest('li') as HTMLElement
+    expect(within(row).queryByText('sync.all.lastSyncAgo')).not.toBeInTheDocument()
+  })
+
+  it('keeps a failed first import visible before it created any account', async () => {
+    accountsFixture = [TR_ACCOUNT]
+    amundiStatus = { ...AMUNDI_INACTIVE, syncStatus: 'FAILED', lastSyncError: 'UPSTREAM_UNAVAILABLE' }
+    renderModal()
+    const row = (await screen.findByText('Amundi')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: 'sync.all.reconnectAction' }))
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=amundi'))
+    expect(apiPost).not.toHaveBeenCalled()
   })
 
   it('spins a row while its server-side sync job is queued or running', async () => {
@@ -879,12 +960,12 @@ describe('SyncAllModal session providers', () => {
     expect(button.querySelector('.animate-spin')).toBeNull()
   }, 15_000)
 
-  it('lists and syncs a live CIC (livrets) session', async () => {
+  it('lists and syncs a live CIC / Crédit Mutuel (livrets) session', async () => {
     cicStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'SUCCESS' }
     apiPost.mockResolvedValue({ data: cicStatus })
     renderModal()
 
-    const row = (await screen.findByText('CIC (livrets)')).closest('li') as HTMLElement
+    const row = (await screen.findByText('CIC / Crédit Mutuel (livrets)')).closest('li') as HTMLElement
     fireEvent.click(within(row).getByRole('button'))
     await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/cic/sync'))
     expect(navigate).not.toHaveBeenCalled()
@@ -894,7 +975,7 @@ describe('SyncAllModal session providers', () => {
     cicStatus = { ...AMUNDI_INACTIVE, syncStatus: 'FAILED', lastSyncError: 'SESSION_EXPIRED', canReconnect: true }
     renderModal()
 
-    const title = await screen.findByText('CIC (livrets)')
+    const title = await screen.findByText('CIC / Crédit Mutuel (livrets)')
     const row = title.closest('li')
     if (!(row instanceof HTMLElement)) throw new Error('Missing CIC connection card')
     fireEvent.click(within(row).getByRole('button'))
@@ -907,15 +988,15 @@ describe('SyncAllModal session providers', () => {
     renderModal()
 
     expect(await screen.findByText('Trade Republic')).toBeInTheDocument()
-    expect(screen.queryByText('CIC (livrets)')).not.toBeInTheDocument()
+    expect(screen.queryByText('CIC / Crédit Mutuel (livrets)')).not.toBeInTheDocument()
   })
 
   /** CIC asks for a confirmation in its app at least once a day, which only its tab can wait for. */
-  it('keeps an expired CIC (livrets) row with its accounts and routes to its tab', async () => {
+  it('keeps an expired CIC / Crédit Mutuel (livrets) row with its accounts and routes to its tab', async () => {
     accountsFixture = [TR_ACCOUNT, CIC_ACCOUNT]
     renderModal()
 
-    const row = (await screen.findByText('CIC (livrets)')).closest('li') as HTMLElement
+    const row = (await screen.findByText('CIC / Crédit Mutuel (livrets)')).closest('li') as HTMLElement
     expect(within(row).getByText('sync.all.sessionExpired')).toBeInTheDocument()
     fireEvent.click(within(row).getByRole('button'))
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=cic'))
@@ -928,7 +1009,7 @@ describe('SyncAllModal session providers', () => {
     accountsFixture = [TR_ACCOUNT, CIC_ACCOUNT]
     renderModal()
 
-    const row = (await screen.findByText('CIC (livrets)')).closest('li') as HTMLElement
+    const row = (await screen.findByText('CIC / Crédit Mutuel (livrets)')).closest('li') as HTMLElement
     fireEvent.click(within(row).getByRole('button'))
     await waitFor(() => expect(navigate).toHaveBeenCalledWith('/sync?tab=cic&reconnect=1'))
   })
@@ -1035,6 +1116,29 @@ describe('SyncAllModal session providers', () => {
  * session, closing the modal mid-batch. Revolut now syncs in place; only its own row button
  * (without remembered credentials) opens the tab.
  */
+describe('SyncAllModal exchange sync', () => {
+  beforeEach(() => {
+    apiGet.mockReset()
+    apiPost.mockReset()
+    navigate.mockReset()
+    resetFixtures()
+  })
+
+  it('translates the region mismatch on the OKX row', async () => {
+    mockStatusEndpoints([{ id: 7, exchangeType: 'OKX', status: 'CONNECTED', region: 'EEA' }])
+    apiPost.mockRejectedValueOnce({
+      response: { status: 422, data: { code: 'OKX_REGION_MISMATCH', detail: 'Synthetic upstream diagnostic' } },
+    })
+    renderModal()
+
+    const row = (await screen.findByText('OKX')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button'))
+
+    expect(await within(row).findByText('sync.exchanges.okxRegionMismatch')).toBeInTheDocument()
+    expect(apiPost.mock.calls[0][0]).toBe('/crypto/exchange/7/sync')
+  })
+})
+
 describe('SyncAllModal Revolut and "Sync all"', () => {
   beforeEach(() => {
     apiGet.mockReset()
@@ -1116,6 +1220,32 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     }))
     expect(navigate).not.toHaveBeenCalled()
     expect(onOpenChange).not.toHaveBeenCalled()
+  })
+
+  it('notifies onActiveSyncChange while Revolut discovery runs and still confirms after the dialog closes', async () => {
+    revolutStatus = REVOLUT_REMEMBERED
+    const onActiveSyncChange = vi.fn()
+    let finishDiscovery!: () => void
+    const defaultGet = apiGet.getMockImplementation()!
+    apiGet.mockImplementation((url: string) =>
+      url === '/revolut/sync/progress'
+        ? new Promise((resolve) => { finishDiscovery = () => resolve({ data: REVOLUT_DONE }) })
+        : defaultGet(url),
+    )
+
+    const { rerender } = renderModal(vi.fn(), onActiveSyncChange)
+    const row = (await screen.findByText('Revolut')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button'))
+    await waitFor(() => expect(onActiveSyncChange).toHaveBeenCalledWith(true))
+
+    rerender(<SyncAllModal open={false} onOpenChange={vi.fn()} onActiveSyncChange={onActiveSyncChange} />)
+    await waitFor(() => expect(finishDiscovery).toBeDefined())
+    finishDiscovery()
+
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/revolut/sync/confirm', {
+      selectedExternalIds: ['acc-1', 'acc-2'], remember: true, voluntary: false,
+    }))
+    await waitFor(() => expect(onActiveSyncChange).toHaveBeenLastCalledWith(false))
   })
 
   it('confirms accounts when discovery finishes before the start request returns', async () => {
@@ -1222,5 +1352,115 @@ describe('SyncAllModal Revolut and "Sync all"', () => {
     expect(await within(row).findByText('REVOLUT_LOGIN_FAILED')).toBeInTheDocument()
     expect(apiPost).not.toHaveBeenCalledWith('/revolut/sync/confirm', expect.anything())
     expect(navigate).not.toHaveBeenCalled()
+  })
+})
+
+describe('SyncAllModal Enable Banking NO_ACCOUNTS', () => {
+  const NO_ACCOUNTS_BANK = {
+    id: 11,
+    institutionId: 'TestBank::FR::personal',
+    institutionName: 'Test Bank',
+    status: 'FAILED',
+    errorCode: 'ENABLE_BANKING_NO_ACCOUNTS',
+    lastSyncedAt: null,
+  }
+
+  beforeEach(() => {
+    apiGet.mockReset()
+    apiPost.mockReset()
+    apiDelete.mockReset()
+    navigate.mockReset()
+    resetFixtures()
+    accountsFixture = []
+    mockStatusEndpoints()
+  })
+
+  it('explains NO_ACCOUNTS, offers Reconnect only and leaves it out of "Sync all"', async () => {
+    banksFixture = [NO_ACCOUNTS_BANK]
+    renderModal()
+
+    const row = (await screen.findByText('Test Bank')).closest('li') as HTMLElement
+    expect(within(row).getByText('sync.connectionStatus.NO_ACCOUNTS')).toBeInTheDocument()
+    expect(within(row).getAllByText('sync.banks.noAccountsError')).toHaveLength(1)
+    expect(within(row).getAllByRole('button')).toHaveLength(1)
+    expect(within(row).getByTitle('sync.banks.reconnect')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /sync\.all\.syncAll/ })).toBeDisabled()
+  })
+
+  it('skips a NO_ACCOUNTS bank row during "Sync all" while syncing active rows', async () => {
+    banksFixture = [NO_ACCOUNTS_BANK]
+    amundiStatus = { ...AMUNDI_INACTIVE, isActive: true, syncStatus: 'IDLE' }
+    apiPost.mockResolvedValue({ data: amundiStatus })
+    renderModal()
+
+    await screen.findByText('Test Bank')
+    await screen.findByText('Amundi')
+    const syncAll = screen.getByRole('button', { name: /sync\.all\.syncAll/ })
+    await waitFor(() => expect(syncAll).toBeEnabled())
+    fireEvent.click(syncAll)
+
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/amundi/sync'))
+    expect(apiPost).not.toHaveBeenCalledWith('/sync/11/retry')
+  })
+
+  it('does not duplicate the no-accounts message when a retry turns a FAILED row NO_ACCOUNTS', async () => {
+    banksFixture = [{ ...NO_ACCOUNTS_BANK, errorCode: null }]
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/11/retry') {
+        banksFixture = [NO_ACCOUNTS_BANK]
+        return Promise.reject({
+          response: { status: 422, data: { code: 'ENABLE_BANKING_NO_ACCOUNTS', detail: 'raw backend message' } },
+        })
+      }
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+    renderModal()
+
+    const row = (await screen.findByText('Test Bank')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: 'sync.banks.retry' }))
+
+    expect(await within(row).findByText('sync.connectionStatus.NO_ACCOUNTS')).toBeInTheDocument()
+    expect(within(row).getAllByText('sync.banks.noAccountsError')).toHaveLength(1)
+    expect(within(row).queryByText(/raw backend message/)).not.toBeInTheDocument()
+  })
+
+  it('clears a prior row error when Reconnect succeeds', async () => {
+    banksFixture = [{ ...NO_ACCOUNTS_BANK, errorCode: null }]
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/11/retry') return Promise.reject({ response: { status: 500, data: {} } })
+      if (url === '/sync/11/reconnect') return Promise.resolve({ data: { requisitionId: 'auth-2', authLink: '' } })
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+    renderModal()
+
+    const row = (await screen.findByText('Test Bank')).closest('li') as HTMLElement
+    fireEvent.click(within(row).getByRole('button', { name: 'sync.banks.retry' }))
+    expect(await within(row).findByText('common.errors.serverError')).toBeInTheDocument()
+
+    fireEvent.click(within(row).getByTitle('sync.banks.reconnect'))
+    await waitFor(() => expect(apiPost).toHaveBeenCalledWith('/sync/11/reconnect'))
+    await waitFor(() => expect(within(row).queryByText('common.errors.serverError')).not.toBeInTheDocument())
+  })
+
+  it('blocks a non-HTTP authLink returned on Reconnect and shows a row error', async () => {
+    const originalLocation = window.location
+    let assignedHref: string | null = null
+    Object.defineProperty(window, 'location', {
+      configurable: true, writable: true,
+      value: { ...originalLocation, get href() { return assignedHref ?? 'http://localhost/' }, set href(v: string) { assignedHref = v } },
+    })
+    try {
+      banksFixture = [{ ...NO_ACCOUNTS_BANK, errorCode: null }]
+      apiPost.mockImplementation((url: string) => url === '/sync/11/reconnect'
+        ? Promise.resolve({ data: { requisitionId: 'auth-2', authLink: 'javascript:alert(1)' } })
+        : Promise.reject(new Error(`Unexpected POST ${url}`)))
+      renderModal()
+      const row = (await screen.findByText('Test Bank')).closest('li') as HTMLElement
+      fireEvent.click(within(row).getByTitle('sync.banks.reconnect'))
+      expect(await within(row).findByText('sync.banks.initiateError')).toBeInTheDocument()
+      expect(assignedHref).toBeNull()
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, writable: true, value: originalLocation })
+    }
   })
 })

@@ -10,7 +10,7 @@ import { Loader2, Tag, Wallet } from 'lucide-react'
 import type { ChainType } from '@/types/api'
 import { SUPPORTED_CHAINS } from '@/types/api'
 import { useAddCryptoWallet } from '@/features/sync/hooks'
-import { formatApiError, getErrorDetail } from '@/lib/errors'
+import { formatApiError } from '@/lib/errors'
 
 interface CryptoWalletFormProps {
   onSuccess: () => void
@@ -39,7 +39,7 @@ export function CryptoWalletForm({ onSuccess, onCancel, variant }: CryptoWalletF
         onSuccess,
         onError: modal
           ? (err: unknown) => {
-              setError(getErrorDetail(err) || (err as { message?: string })?.message || t('sync.wallets.connectError'))
+              setError(formatApiError(err, t, 'sync.wallets.connectError'))
             }
           : undefined,
       },

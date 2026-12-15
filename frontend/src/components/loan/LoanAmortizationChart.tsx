@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, CartesianGrid, ReferenceLine, XAxis, YAxis } from 'recharts'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { type ChartConfig, ChartContainer, ChartTooltip } from '@/components/ui/chart'
-import { localeFromLanguage } from '@/lib/utils'
+import { localeFromLanguage, toDate } from '@/lib/utils'
 import { useMoney } from '@/hooks/use-money'
 import { MONEY_AXIS_WIDTH } from '@/lib/money'
 import type { LoanInstallment } from '@/types/api'
@@ -26,7 +26,7 @@ function buildPoints(schedule: LoanInstallment[]): ChartPoint[] {
   return schedule.map(inst => ({
     date: inst.date,
     remaining: inst.remainingBalance,
-    isPast: new Date(inst.date) <= today,
+    isPast: toDate(inst.date) <= today,
   }))
 }
 
@@ -43,14 +43,14 @@ function AmortizationTooltip({ active, payload, labels }: {
   const money = useMoney()
   if (!active || !payload?.length) return null
   const item = payload[0]
-  const dateStr = new Date(item.payload.date).toLocaleDateString(labels.locale, {
+  const dateStr = toDate(item.payload.date).toLocaleDateString(labels.locale, {
     month: 'long', year: 'numeric',
   })
   return (
     <div className="rounded-xl bg-popover px-3 py-2.5 text-xs text-popover-foreground shadow-lg ring-1 ring-foreground/5 dark:ring-foreground/10">
       <div className="mb-1.5 font-medium capitalize">{dateStr}</div>
       <div className="flex items-center gap-2 py-0.5">
-        <div className="h-0.5 w-4 shrink-0 rounded-full" style={{ backgroundColor: 'var(--color-remaining)' }} />
+        <div className="h-0.5 w-4 shrink-0 rounded-full bg-[var(--color-remaining)]" />
         <span className="text-muted-foreground">{labels.remaining}</span>
         <span className="ml-auto font-medium tabular-nums text-foreground">
           {money.amount(item.value, labels.currency)}
@@ -77,11 +77,11 @@ export function LoanAmortizationChart({ schedule, className }: LoanAmortizationC
   const labels = useMemo(() => ({
     remaining: t('debt.remainingBalance'),
     locale: localeFromLanguage(i18n.resolvedLanguage ?? i18n.language),
-    currency: 'EUR',
-  }), [t, i18n.resolvedLanguage, i18n.language])
+    currency: money.currency,
+  }), [money.currency, t, i18n.resolvedLanguage, i18n.language])
 
   const xAxisFormatter = (value: string) =>
-    new Date(value).toLocaleDateString(labels.locale, { month: 'short', year: '2-digit' })
+    toDate(value).toLocaleDateString(labels.locale, { month: 'short', year: '2-digit' })
 
   if (points.length === 0) return null
 

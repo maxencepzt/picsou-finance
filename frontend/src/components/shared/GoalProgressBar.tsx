@@ -26,7 +26,7 @@ export function GoalProgressBar({ goal }: GoalProgressBarProps) {
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>{goal.isOnTrack ? t('goals.onTrack') : t('goals.behind')}</span>
         <span>
-          {goal.monthsLeft} {t('goals.monthsLeft')}
+          {t('common.labelColon', { label: t('goals.monthsLeft') })} {goal.monthsLeft}
         </span>
       </div>
     </div>

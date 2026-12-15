@@ -9,6 +9,7 @@ import type {
   FeesSummary,
   HoldingClassificationRequest,
   HoldingClassificationResponse,
+  PriceAliasResponse,
   HoldingClassificationView,
   Performance,
   Projection,
@@ -55,6 +56,21 @@ export const analysisApi = {
     api
       .get<HoldingClassificationView>(
         `/accounts/${accountId}/holdings/${encodeURIComponent(ticker)}/classification`,
+      )
+      .then(r => r.data),
+
+  priceAlias: (accountId: number, ticker: string) =>
+    api
+      .get<PriceAliasResponse>(
+        `/accounts/${accountId}/holdings/${encodeURIComponent(ticker)}/price-alias`,
+      )
+      .then(r => r.data),
+
+  setPriceAlias: (accountId: number, ticker: string, target: string | null) =>
+    api
+      .put<PriceAliasResponse>(
+        `/accounts/${accountId}/holdings/${encodeURIComponent(ticker)}/price-alias`,
+        { target },
       )
       .then(r => r.data),
 

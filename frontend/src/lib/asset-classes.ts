@@ -18,6 +18,7 @@ const CLASS_OF: Record<AccountType, AssetClassKey | null> = {
   PRECIOUS_METALS: 'other',
   // Money lent to a person is owed back, not invested: an asset, but no market class.
   PEER_LOAN: 'other',
+  CROWDFUNDING: 'other',
   OTHER: 'other',
   LOAN: null, CREDIT_CARD: null,
 }

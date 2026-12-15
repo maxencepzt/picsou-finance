@@ -26,10 +26,12 @@ import { FortuneoPanel } from '@/components/sync/FortuneoPanel'
 import { AmexPanel } from '@/components/sync/AmexPanel'
 import { CorumPanel } from '@/components/sync/CorumPanel'
 import { SofidyPanel } from '@/components/sync/SofidyPanel'
+import { PremiereBriquePanel } from '@/components/sync/PremiereBriquePanel'
 import { LouvePanel } from '@/components/sync/LouvePanel'
 import { IbkrPanel } from '@/components/sync/IbkrPanel'
 import { SimplefinPanel } from '@/components/sync/SimplefinPanel'
 import { WisePanel } from '@/components/sync/WisePanel'
+import { YomoniPanel } from '@/components/sync/YomoniPanel'
 import { CmesPanel } from '@/components/sync/CmesPanel'
 import { CicPanel } from '@/components/sync/CicPanel'
 import { catalogEntry } from '@/pages/sync/catalog'
@@ -80,6 +82,7 @@ const PANEL_STEPS: Record<string, ComponentType<{ onConnected?: () => void }>> =
   ibkr: IbkrPanel,
   simplefin: SimplefinPanel,
   wise: WisePanel,
+  yomoni: YomoniPanel,
   amundi: AmundiPanel,
   cmes: CmesPanel,
   natixis: NatixisPanel,
@@ -88,6 +91,7 @@ const PANEL_STEPS: Record<string, ComponentType<{ onConnected?: () => void }>> =
   amex: AmexPanel,
   corum: CorumPanel,
   sofidy: SofidyPanel,
+  'premiere-brique': PremiereBriquePanel,
   louve: LouvePanel,
 }
 

@@ -4,22 +4,32 @@
 COMPOSE  := docker compose -f docker/docker-compose.yml
 SIDECARS := $(patsubst services/%/Dockerfile,%,$(wildcard services/*-auth/Dockerfile))
 REMOTE   ?= origin
+PYTHON   ?= $(if $(shell command -v python3 2>/dev/null),python3,python)
 
-.PHONY: help dev db dev-backend dev-frontend format deps test test-backend test-frontend lint-frontend unit-frontend test-e2e \
-        test-sidecars test-sidecar-base test-sidecar build desktop release
+.PHONY: help changelog dev db dev-backend dev-frontend format deps test test-backend lint-backend unit-backend integration-backend \
+        test-frontend lint-frontend unit-frontend test-e2e test-sidecars test-sidecar-base test-sidecar test-repo build desktop release \
+        new-migration new-connector
 
 help:
 	@echo "make dev                       PostgreSQL in Docker, backend on :8080, Vite on :5173"
 	@echo "make format                    Prettier on the frontend sources"
+	@echo "make new-connector NAME=x      generate an offline savings connector starter in connector-starters/"
+	@echo "make new-migration NAME=x      scaffold the next PostgreSQL + SQLite migration (REMOTE=origin, or REMOTE=upstream from a fork; DRY_RUN=1, NO_FETCH=1)"
 	@echo "make test                      backend, frontend (unit and e2e), every sidecar"
-	@echo "make test-backend [TEST=Class] backend Maven tests, or one class or method"
+	@echo "make test-backend [TEST=name]  backend: fmt, clippy, tests (PostgreSQL 16 on 127.0.0.1:55432, trust), then on SQLite"
+	@echo "make lint-backend              cargo fmt --check and clippy"
+	@echo "make unit-backend [TEST=name]  the backend's unit and doc tests"
+	@echo "make integration-backend [DB=sqlite] [TEST=name] [SHARD=i/n]  the integration tests, filtered or one shard"
+	@echo "make desktop                   the desktop app bundle (Rust, Tauri CLI, bun)"
 	@echo "make test-frontend             lint, typecheck, Vitest"
 	@echo "make lint-frontend             ESLint (zero warnings) and TypeScript"
 	@echo "make unit-frontend [SHARD=i/n] Vitest, optionally one shard (VITEST_JSON=file writes a JSON report)"
 	@echo "make test-e2e                  Playwright in demo mode"
 	@echo "make test-sidecar SIDECAR=x    one sidecar image and its tests (x: $(firstword $(SIDECARS)), ...)"
 	@echo "make test-sidecars             the shared base, then every sidecar"
+	@echo "make test-repo [TEST=pattern]  the repository checks in .github/tests (docs, workflows, conventions; needs PyYAML)"
 	@echo "make build [SERVICES=...]      the app and sidecar images, through Compose"
+	@echo "make changelog VERSION=x.y.z   move changelog.d/ and [Unreleased] into a [x.y.z] section"
 	@echo "make release VERSION=x.y.z     check CHANGELOG.md, tag, push the tag (CI publishes)"
 
 # --- dev ---------------------------------------------------------------------
@@ -28,7 +38,7 @@ dev: db
 	$(MAKE) -j2 dev-backend dev-frontend
 
 # Reuses the container across runs; its data stays until `docker rm -f picsou-db`.
-# The probe logs in with the backend's credentials (application.yml) over TCP on the
+# The probe logs in with the backend's dev credentials (backend-rs/src/config.rs) over TCP on the
 # container's address: the socket and localhost trust any user, and pg_isready also
 # answers while the first-boot init still runs on the socket.
 # The container also holds the backend's dev secrets, generated when it is created:
@@ -63,7 +73,7 @@ dev-backend:
 	  exit 1; \
 	fi; \
 	export JWT_SECRET CRYPTO_ENCRYPTION_KEY; \
-	cd backend && exec mvn spring-boot:run -Dspring-boot.run.profiles=dev
+	cd backend-rs && SPRING_PROFILES_ACTIVE=dev exec cargo run
 
 dev-frontend: | frontend/node_modules
 	cd frontend && bun run dev
@@ -75,18 +85,45 @@ format: | frontend/node_modules
 deps frontend/node_modules:
 	cd frontend && bun install --frozen-lockfile
 
+# Make exports command-line variables. Read NAME in Python so it never becomes shell code.
+new-connector:
+	$(PYTHON) docs/templates/connector/new.py
+
+# --- migrations --------------------------------------------------------------
+
+# Scaffolds the next free PostgreSQL V<n>__<name>.sql and SQLite V<m>__<name>.sql (counting
+# $(REMOTE)/main, every open $(REMOTE)/release/* branch, and the working tree) and registers the
+# SQLite migration in backend-rs/src/db/sqlite/migrate.rs. Pass DRY_RUN=1 to preview or NO_FETCH=1
+# to skip git fetch.
+new-migration:
+	@test -n "$(NAME)" || { echo "usage: make new-migration NAME=<snake_case> [REMOTE=origin|upstream] [DRY_RUN=1] [NO_FETCH=1]"; exit 1; }
+	$(PYTHON) backend-rs/scripts/migrations.py new --remote "$(REMOTE)" $(if $(filter 1 true yes,$(DRY_RUN)),--dry-run) $(if $(filter 1 true yes,$(NO_FETCH)),--no-fetch) -- "$(NAME)"
+
 # --- test --------------------------------------------------------------------
 
 test: test-backend test-frontend test-e2e test-sidecars
 
-# The suite never calls a real sidecar: any key will do. SOFIDY_PYTHON=python3 also
-# runs the Java/Python Sofidy contract test (needs `pip install -r services/base/requirements.txt`).
-# CI shards the suite with SHARD_INCLUDES or SHARD_EXCLUDES: an absolute surefire
-# includesFile or excludesFile (.github/scripts/backend_shards.py).
-test-backend: export APP_SIDECAR_API_KEY ?= test-only
-test-backend: export PYTHONPATH := $(CURDIR)/services/base
-test-backend:
-	cd backend && mvn -B test $(if $(SOFIDY_PYTHON),-Dsofidy.contract.python=$(SOFIDY_PYTHON)) $(if $(TEST),-Dtest=$(TEST)) $(if $(SHARD_INCLUDES),-Dsurefire.includesFile=$(SHARD_INCLUDES)) $(if $(SHARD_EXCLUDES),-Dsurefire.excludesFile=$(SHARD_EXCLUDES))
+# The suite creates and drops its own databases on PostgreSQL 16 at 127.0.0.1:55432 with trust
+# authentication (backend-rs/README.md), then the integration tests run again on embedded SQLite,
+# the engine of the desktop app and of docker/compose.sqlite.yml. TEST filters the test names.
+test-backend: lint-backend unit-backend
+	$(MAKE) --no-print-directory integration-backend DB=
+	$(MAKE) --no-print-directory integration-backend DB=sqlite
+
+lint-backend:
+	cd backend-rs && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings
+
+unit-backend:
+	cd backend-rs && cargo test --locked --lib --bins $(TEST) && cargo test --locked --doc $(TEST)
+
+# DB=sqlite runs on embedded SQLite, PostgreSQL otherwise. CI runs one shard per job and checks
+# their outputs together ran every test once: SHARD=k/n keeps every nth test of the binary's
+# sorted list, from the kth, so a new test needs no entry anywhere. A failed listing or an empty
+# selection stops the recipe: `--exact` with no name would run every test.
+integration-backend:
+	cd backend-rs && $(if $(SHARD),list=$$(cargo test --locked --test integration $(TEST) -- --list --format terse) \
+	  && tests=$$(printf '%s\n' "$$list" | python3 ../.github/scripts/backend_shards.py select $(SHARD)) &&) \
+	  $(if $(DB),PICSOU_TEST_DB=$(DB) )cargo test --locked --test integration $(if $(SHARD),-- --exact $$tests,$(TEST))
 
 test-frontend: lint-frontend unit-frontend
 
@@ -97,17 +134,26 @@ lint-frontend: | frontend/node_modules
 unit-frontend: | frontend/node_modules
 	cd frontend && bun run test $(if $(SHARD),--shard=$(SHARD)) $(if $(VITEST_JSON),--reporter=default --reporter=json --outputFile.json=$(abspath $(VITEST_JSON)))
 
-# PLAYWRIGHT_DEPS=--with-deps also installs Chromium's system libraries through apt. CI no
-# longer sets it: it installs them only when a headless launch probe fails.
+# The .github folder is not an importable package, so these tests run through discovery.
+test-repo:
+	$(PYTHON) -m unittest discover -s .github/tests $(if $(TEST),-k $(TEST))
+
+# PLAYWRIGHT_DEPS=--with-deps also installs Chromium's system libraries through apt.
+# CI already installed and probed the headless shell. A second install pulls full Chromium.
 test-e2e: | frontend/node_modules
-	cd frontend && bunx playwright install $(PLAYWRIGHT_DEPS) chromium && VITE_DEMO_MODE=true bun run test:e2e
+ifneq ($(PLAYWRIGHT_READY),1)
+	cd frontend && bunx playwright install $(PLAYWRIGHT_DEPS) chromium
+endif
+	cd frontend && VITE_DEMO_MODE=true bun run test:e2e
 
 test-sidecars: test-sidecar-base
 	for sidecar in $(SIDECARS); do $(MAKE) --no-print-directory test-sidecar SIDECAR=$$sidecar || exit 1; done
 
 # The Camoufox base includes the Python one: discovery runs every services/base test.
+# CI builds the base first with Buildx GHA cache and passes SKIP_BASE_BUILD=1;
+# local runs build it directly without flags.
 test-sidecar-base:
-	docker build --target camoufox --tag picsou-sidecar-camoufox services/base
+	$(if $(filter 1 true yes,$(SKIP_BASE_BUILD)),,docker build --target camoufox --tag picsou-sidecar-camoufox services/base)
 	docker run --rm --entrypoint python --volume "$(CURDIR)/services:/services:ro" --workdir /services/base picsou-sidecar-camoufox -m unittest discover -v
 
 # The tests run in the built image, from the read-only checkout, with the test-only
@@ -118,7 +164,7 @@ test-sidecar: IMAGE = picsou-$(SIDECAR):test
 test-sidecar: ARCH ?= $(subst arm64,aarch64,$(shell uname -m))
 test-sidecar:
 	@test -n "$(BASE)" || { echo "SIDECAR must be one of: $(SIDECARS)"; exit 1; }
-	docker build --target $(BASE) --tag picsou-sidecar-$(BASE) services/base
+	$(if $(filter 1 true yes,$(SKIP_BASE_BUILD)),,docker build --target $(BASE) --tag picsou-sidecar-$(BASE) services/base)
 	docker build --tag $(IMAGE) services/$(SIDECAR)
 	docker run --rm --network none --entrypoint sh $(IMAGE) -c 'test "$$(id -u)" -ne 0 && test "$$PICSOU_SIDECAR_BASE" = sidecar-$(BASE) && python -c "import main"'
 	$(if $(filter camoufox,$(BASE)),docker run --rm --network none --entrypoint sh $(IMAGE) -c 'test "$$(uname -m)" = $(ARCH)')
@@ -131,11 +177,11 @@ test-sidecar:
 
 # --- build and release -------------------------------------------------------
 
-# The desktop app for Linux (#587): the backend jar and the SPA, the JRE and PostgreSQL of the
-# Docker release (desktop/scripts/fetch_runtime.py), then the Tauri bundles. Needs Rust,
-# the Tauri CLI (cargo install tauri-cli --version '^2') and the WebKitGTK 4.1 headers.
+# The desktop app for this machine (#587): the SPA, PostgreSQL and pg_dump of the Docker release's
+# major and the sidecars (desktop/scripts/fetch_runtime.py), then the Tauri bundles, whose shell
+# links backend-rs. Needs Rust, the Tauri CLI (cargo install tauri-cli --version '^2') and, on
+# Linux, the WebKitGTK 4.1 headers.
 desktop:
-	cd backend && mvn -q package -DskipTests
 	cd frontend && bun install --frozen-lockfile && bun run build
 	python3 desktop/scripts/fetch_runtime.py
 	cd desktop/src-tauri && cargo tauri build
@@ -152,11 +198,16 @@ build:
 # Same rule as the chart step in docker.yml: no leading zero in a numeric identifier.
 SEMVER_N := (0|[1-9][0-9]*)
 SEMVER_PRE := ($(SEMVER_N)|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)
+changelog:
+	@test -n "$(VERSION)" || { echo "usage: make changelog VERSION=x.y.z"; exit 1; }
+	python3 .github/scripts/changelog.py release $(VERSION) $$(date +%F)
+
 release:
 	@echo "$(VERSION)" | grep -Eq "^$(SEMVER_N)\.$(SEMVER_N)\.$(SEMVER_N)(-$(SEMVER_PRE)(\.$(SEMVER_PRE))*)?$$" \
 	  || { echo "usage: make release VERSION=x.y.z (no leading v)"; exit 1; }
 	@grep -q '^## \[$(VERSION)\]' CHANGELOG.md \
 	  || { echo "CHANGELOG.md has no '## [$(VERSION)]' section"; exit 1; }
+	@$(PYTHON) .github/scripts/desktop_release.py check-versions "$(VERSION)"
 	@test -z "$$(git status --porcelain)" || { echo "the working tree has uncommitted changes"; exit 1; }
 	git fetch $(REMOTE) main
 	@git merge-base --is-ancestor HEAD FETCH_HEAD || { echo "HEAD is not on $(REMOTE)/main"; exit 1; }

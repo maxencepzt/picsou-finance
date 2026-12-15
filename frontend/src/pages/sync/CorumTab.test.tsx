@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -270,7 +270,8 @@ describe('CorumTab', () => {
       renderTab()
 
       expect(await screen.findByText('sync.corum.life.synced')).toBeInTheDocument()
-      expect(screen.getByText(/scpi.sync.found/)).toBeInTheDocument()
+      // The accounts and the SCPI funds load independently: wait for both.
+      expect(await screen.findByText(/scpi.sync.found/)).toBeInTheDocument()
     })
   })
 })

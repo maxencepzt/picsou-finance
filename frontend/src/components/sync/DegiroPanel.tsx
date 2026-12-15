@@ -8,6 +8,7 @@ import {
   PanelError,
   PanelField,
   PanelForm,
+  PanelIntro,
   PanelLoading,
   PanelStatus,
 } from "@/components/sync/ProviderPanel"
@@ -116,10 +117,16 @@ export function DegiroPanel({ onConnected }: DegiroPanelProps = {}) {
               </Button>
             </>
           }
-        />
+        >
+          <p className="text-muted-foreground">{t("sync.degiro.scope")}</p>
+        </PanelStatus>
       ) : needsReauth ? (
-        <PanelStatus tone="warning" label={t("sync.degiro.reauthRequired")} meta={[lastSyncLabel]} />
-      ) : null}
+        <PanelStatus tone="warning" label={t("sync.degiro.reauthRequired")} meta={[lastSyncLabel]}>
+          <p className="text-muted-foreground">{t("sync.degiro.scope")}</p>
+        </PanelStatus>
+      ) : (
+        <PanelIntro>{t("sync.degiro.scope")}</PanelIntro>
+      )}
 
       {visibleError && (
         <PanelError
@@ -228,7 +235,7 @@ export function DegiroPanel({ onConnected }: DegiroPanelProps = {}) {
           }}
           step={{ icon: ShieldCheck, title: t("sync.degiro.totpPrompt") }}
           actions={
-            <Button type="submit" size="xs" className={PANEL_ACTION} disabled={complete.isPending}>
+            <Button type="submit" size="xs" className={PANEL_ACTION} disabled={complete.isPending || totpCode.length !== 6}>
               {complete.isPending && <RefreshCw className="animate-spin" />}
               {t("sync.degiro.connect")}
             </Button>
@@ -241,8 +248,10 @@ export function DegiroPanel({ onConnected }: DegiroPanelProps = {}) {
               type="text"
               inputMode="numeric"
               autoComplete="one-time-code"
+              maxLength={6}
+              pattern="[0-9]{6}"
               value={totpCode}
-              onChange={event => setTotpCode(event.target.value)}
+              onChange={event => setTotpCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
               required
               autoFocus
             />

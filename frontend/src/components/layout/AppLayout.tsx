@@ -22,6 +22,7 @@ export function AppLayout() {
   useEffect(() => (hideAmounts ? tintMasks() : undefined), [hideAmounts])
   const [searchOpen, setSearchOpen] = useState(false)
   const [syncOpen, setSyncOpen] = useState(false)
+  const [syncActive, setSyncActive] = useState(false)
 
   // ⌘K on macOS, Ctrl+K elsewhere, from any page.
   useEffect(() => {
@@ -50,8 +51,13 @@ export function AppLayout() {
           className="flex min-w-0 flex-1 flex-col overflow-hidden pb-[calc(5rem+env(safe-area-inset-bottom))] outline-none md:pb-0">
           <DegradedModeBanner />
           {/* Mobile: main stops where the fixed bottom nav starts (bar + bottom-4 + safe area);
-              the p-4 gutter matches the nav's inset-x-4 and keeps the last card off its edge. */}
-          <div className="flex-1 overflow-auto p-4 md:px-6 md:pt-6 md:pb-10">
+              the p-4 gutter matches the nav's inset-x-4 and keeps the last card off its edge.
+              This is the only element that scrolls the page. `relative` makes it the containing
+              block of absolutely positioned content (sr-only labels and tables): without it they
+              are placed against the window and, below the fold, stretch the document, which then
+              scrolls too. tabIndex={-1} lets a click on the content focus this element rather
+              than <main>, which does not scroll, so the arrow, Page and space keys scroll the page. */}
+          <div tabIndex={-1} className="relative flex-1 overflow-auto p-4 outline-none md:px-6 md:pt-6 md:pb-10">
             <div className="w-full max-w-[80rem]">
               <Outlet />
             </div>
@@ -60,8 +66,11 @@ export function AppLayout() {
       </div>
       <MobileBottomNav />
       <CommandPalette open={searchOpen} onOpenChange={setSearchOpen} onSyncAll={() => setSyncOpen(true)} />
-      {/* Mounted only while open: the modal reads the status of every connector. */}
-      {syncOpen && <SyncAllModal open onOpenChange={setSyncOpen} />}
+      {/* Mounted while open or while a sync runs: the modal reads the status of every connector,
+          and unmounting mid-sync would drop the callbacks of its in-flight requests. */}
+      {(syncOpen || syncActive) && (
+        <SyncAllModal open={syncOpen} onOpenChange={setSyncOpen} onActiveSyncChange={setSyncActive} />
+      )}
       <TelemetryRuntime />
       <TelemetryConsentDialog />
       <InstanceStatusDialog />

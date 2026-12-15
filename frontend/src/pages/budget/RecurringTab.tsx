@@ -3,131 +3,21 @@ import { useTranslation } from 'react-i18next'
 import { CalendarClock, Plus, RefreshCw, Repeat } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { NumericInput } from '@/components/shared/NumericInput'
-import { DateInput } from '@/components/shared/DateInput'
-import { NativeSelect } from '@/components/shared/NativeSelect'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { EmptyState } from '@/components/shared/EmptyState'
 import { ErrorState } from '@/components/shared/ErrorState'
 import { Skeleton } from '@/components/ui/skeleton'
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
-import {
-  useCategories,
-  useCreateRecurring,
   useDetectRecurring,
   useRecurring,
   useRecurringCalendar,
 } from '@/features/budget/hooks'
-import { cn, formatNumber, getLocale, parseAmount } from '@/lib/utils'
-import type { RecurringCadence } from '@/types/api'
+import { cn, formatNumber, getLocale } from '@/lib/utils'
+import { useMoney } from '@/hooks/use-money'
 import { BudgetToolbar, ColorDot } from './budget-utils'
-import { CADENCE_LABEL_KEY } from './budget-meta'
 import { SubscriptionCard } from './SubscriptionCard'
 import { ActivityFeed } from './ActivityFeed'
-
-const CADENCES: RecurringCadence[] = ['WEEKLY', 'BIWEEKLY', 'MONTHLY', 'QUARTERLY', 'YEARLY']
-
-function RecurringForm({ open, onOpenChange }: {
-  open: boolean
-  onOpenChange: (open: boolean) => void
-}) {
-  const { t } = useTranslation()
-  const { data: categories } = useCategories()
-  const createRecurring = useCreateRecurring()
-
-  const [label, setLabel] = useState('')
-  const [counterparty, setCounterparty] = useState('')
-  const [amount, setAmount] = useState('')
-  const [cadence, setCadence] = useState<RecurringCadence>('MONTHLY')
-  const [nextDueDate, setNextDueDate] = useState('')
-  const [categoryId, setCategoryId] = useState<number | ''>('')
-
-  function submit() {
-    if (label.trim() === '' || amount.trim() === '') return
-    createRecurring.mutate({
-      label: label.trim(),
-      counterparty: counterparty.trim() || undefined,
-      expectedAmount: parseAmount(amount),
-      cadence,
-      nextDueDate: nextDueDate || undefined,
-      categoryId: categoryId === '' ? undefined : Number(categoryId),
-    }, { onSuccess: () => onOpenChange(false) })
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
-        <DialogHeader>
-          <DialogTitle>{t('budget.recurring.addTitle')}</DialogTitle>
-          <DialogDescription>{t('budget.recurring.formHint')}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="rec-label">{t('budget.recurring.label')}</Label>
-            <Input id="rec-label" value={label} onChange={(e) => setLabel(e.target.value)}
-              placeholder="Netflix" />
-          </div>
-          <div className="space-y-2">
-            <Label htmlFor="rec-cp">{t('budget.recurring.counterparty')}</Label>
-            <Input id="rec-cp" value={counterparty} onChange={(e) => setCounterparty(e.target.value)}
-              placeholder="NETFLIX.COM" />
-          </div>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="rec-amount">{t('budget.recurring.amount')}</Label>
-              <NumericInput id="rec-amount" value={amount}
-                onChange={(e) => setAmount(e.target.value)} placeholder="-13.49" />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="rec-cadence">{t('budget.recurring.cadence')}</Label>
-              <NativeSelect id="rec-cadence" value={cadence}
-                onChange={(e) => setCadence(e.target.value as RecurringCadence)}>
-                {CADENCES.map((c) => (
-                  <option key={c} value={c}>{t(CADENCE_LABEL_KEY[c])}</option>
-                ))}
-              </NativeSelect>
-            </div>
-          </div>
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div className="space-y-2">
-              <Label htmlFor="rec-due">{t('budget.recurring.nextDue')}</Label>
-              <DateInput id="rec-due" value={nextDueDate} onChange={setNextDueDate} />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="rec-cat">{t('budget.recurring.category')}</Label>
-              <NativeSelect id="rec-cat" value={categoryId}
-                onChange={(e) => setCategoryId(e.target.value === '' ? '' : Number(e.target.value))}>
-                <option value="">{t('budget.recurring.noCategory')}</option>
-                {(categories ?? []).filter((c) => !c.archived).map((c) => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </NativeSelect>
-            </div>
-          </div>
-        </div>
-        <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}
-            disabled={createRecurring.isPending}>
-            {t('common.cancel')}
-          </Button>
-          <Button onClick={submit}
-            disabled={createRecurring.isPending || label.trim() === '' || amount.trim() === ''}>
-            {createRecurring.isPending ? t('common.loading') : t('common.save')}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
-}
+import { RecurringForm } from './RecurringForm'
 
 /** Group upcoming occurrences by `yyyy-MM` for a compact agenda. */
 function useGroupedCalendar(horizonDays: number) {
@@ -144,6 +34,7 @@ function useGroupedCalendar(horizonDays: number) {
 
 export function RecurringTab() {
   const { t } = useTranslation()
+  const money = useMoney()
   const { data: series, isLoading, isError: seriesError, refetch: refetchSeries } = useRecurring()
   const detect = useDetectRecurring()
   const { groups, isLoading: calLoading, isError: calError, refetch: refetchCal, total } = useGroupedCalendar(90)
@@ -216,7 +107,7 @@ export function RecurringTab() {
                     </h3>
                     <ul className="flex flex-col gap-2">
                       {(occs ?? []).map((occ) => {
-                        const displayLabel = `${occ.label}${occ.creditCardPayment && occ.rewardPoints != null ? ` · ${formatNumber(occ.rewardPoints)} ${t('accounts.amex.miles')}` : ''}`
+                        const displayLabel = `${occ.label}${occ.creditCardPayment && occ.rewardPoints != null ? ` · ${money.quantity(formatNumber(occ.rewardPoints))} ${t('accounts.amex.miles')}` : ''}`
                         return (
                           <li key={`${occ.seriesId}-${occ.dueDate}`}
                             className="flex items-center gap-2.5 text-[13px]">
@@ -239,7 +130,8 @@ export function RecurringTab() {
         </Card>
       </div>
 
-      <RecurringForm open={formOpen} onOpenChange={setFormOpen} />
+      {/* A new key on each opening resets the fields; the close animation still plays. */}
+      <RecurringForm key={formOpen ? 'open' : 'closed'} open={formOpen} onOpenChange={setFormOpen} />
     </div>
   )
 }

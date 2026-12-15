@@ -1,13 +1,12 @@
 import { useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
-import { useQuery } from '@tanstack/react-query'
 import { Check, CircleAlert, Loader2, ShieldCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { AlertBanner } from '@/components/shared/AlertBanner'
 import { cn } from '@/lib/utils'
 import { formatApiError } from '@/lib/errors'
-import { oauthConsentApi } from '@/features/oauthConsent/api'
+import { useConsentInfo } from '@/features/oauthConsent/hooks'
 import { scopeGroup, scopeI18nKey } from '@/features/accessKeys/scopes'
 import { AuthScreen } from '@/pages/login/AuthScreen'
 
@@ -27,6 +26,9 @@ function ScopeCheckbox({
 }) {
   const { t } = useTranslation()
   const k = scopeI18nKey(scope)
+  // Scopes outside the catalog (e.g. openid) have no translation: show their name, not the key.
+  const label = t(`accessKeys.scopes.${k}.label`, { defaultValue: scope })
+  const desc = t(`accessKeys.scopes.${k}.desc`, { defaultValue: '' })
   return (
     <label className="flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors hover:bg-muted/60 has-focus-visible:bg-muted/60 has-focus-visible:outline-2 has-focus-visible:-outline-offset-2 has-focus-visible:outline-ring">
       <input
@@ -48,10 +50,10 @@ function ScopeCheckbox({
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-          <span className="text-sm font-medium text-foreground">{t(`accessKeys.scopes.${k}.label`)}</span>
-          <code className="font-mono text-xs text-muted-foreground">{scope}</code>
+          <span className="text-sm font-medium text-foreground">{label}</span>
+          {label !== scope && <code className="font-mono text-xs text-muted-foreground">{scope}</code>}
         </span>
-        <span className="mt-0.5 block text-[13px] leading-5 text-muted-foreground">{t(`accessKeys.scopes.${k}.desc`)}</span>
+        {desc && <span className="mt-0.5 block text-[13px] leading-5 text-muted-foreground">{desc}</span>}
       </span>
     </label>
   )
@@ -73,12 +75,7 @@ export function ConsentPage() {
   const scopeParam = searchParams.get('scope') ?? ''
   const state = searchParams.get('state') ?? ''
 
-  const { data, isLoading, isError, error } = useQuery({
-    queryKey: ['oauthConsentInfo', clientId, scopeParam, state],
-    queryFn: () => oauthConsentApi.getConsentInfo({ clientId, scope: scopeParam, state }),
-    enabled: !!clientId,
-    retry: false,
-  })
+  const { data, isLoading, isError, error } = useConsentInfo({ clientId, scope: scopeParam, state })
 
   // Every requested scope starts pre-approved (standard consent-screen UX) — the user opts OUT
   // of a scope by unchecking it, rather than having to opt into everything from scratch. Synced

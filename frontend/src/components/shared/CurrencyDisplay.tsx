@@ -1,4 +1,5 @@
 import { useMoney } from '@/hooks/use-money'
+import { cn } from '@/lib/utils'
 
 interface CurrencyDisplayProps {
   value: number
@@ -16,17 +17,23 @@ interface CurrencyDisplayProps {
   publicQuote?: boolean
 }
 
-export function CurrencyDisplay({ value, currency, className, showSign = false, publicQuote = false }: CurrencyDisplayProps) {
+export function CurrencyDisplay({
+  value,
+  currency,
+  className,
+  showSign = false,
+  publicQuote = false,
+}: CurrencyDisplayProps) {
   const money = useMoney()
-  const cur = currency || 'EUR'
+  const cur = currency || money.currency
 
   const formatted = publicQuote
     ? money.quote(Math.abs(value), cur)
     : money.amount(Math.abs(value), cur)
-  const sign = showSign && value >= 0 ? '+' : value < 0 ? '-' : ''
+  const sign = showSign && value > 0 ? '+' : value < 0 ? '-' : ''
 
   return (
-    <span className={className}>
+    <span className={cn('font-sans tabular-nums', className)}>
       {sign}{formatted}
     </span>
   )

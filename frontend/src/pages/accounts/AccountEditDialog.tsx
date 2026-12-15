@@ -1,7 +1,9 @@
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 import { AccountForm } from '@/components/shared/AccountForm'
 import { useAccounts, useUpdateAccount, useUpdateDebtMetadata } from '@/features/accounts/hooks'
+import { formatApiError, getErrorCode } from '@/lib/errors'
 import type { Account, AccountRequest, AccountType } from '@/types/api'
 
 type AccountFormData = {
@@ -59,26 +61,35 @@ export function AccountEditDialog({ account, onClose }: { account: Account | nul
       // Same "undefined keeps it" rule; only a PEA offers the field.
       depositCeiling: data.type === 'PEA' ? data.depositCeiling : undefined,
     }
-    await updateAccount.mutateAsync({ id: account.id, data: request })
-    if (data.type === 'LOAN' && data.borrowedAmount && data.borrowedAmount > 0) {
-      await updateDebt.mutateAsync({
-        id: account.id,
-        data: {
-          borrowedAmount: data.borrowedAmount,
-          interestRate: data.interestRatePct != null ? data.interestRatePct / 100 : undefined,
-          monthlyPayment: data.monthlyPayment,
-          insuranceMonthly: data.insuranceMonthly,
-          fileFees: data.fileFees,
-          lenderName: data.provider || undefined,
-          startDate: data.startDate || undefined,
-          endDate: data.endDate || undefined,
-          // null, not undefined: an omitted key would leave a previously linked property
-          // attached when the user picks "no linked asset".
-          linkedAccountId: data.linkedAccountId ?? null,
-        },
-      })
+    try {
+      await updateAccount.mutateAsync({ id: account.id, data: request })
+      if (data.type === 'LOAN' && data.borrowedAmount && data.borrowedAmount > 0) {
+        await updateDebt.mutateAsync({
+          id: account.id,
+          data: {
+            borrowedAmount: data.borrowedAmount,
+            interestRate: data.interestRatePct != null ? data.interestRatePct / 100 : undefined,
+            monthlyPayment: data.monthlyPayment,
+            insuranceMonthly: data.insuranceMonthly,
+            fileFees: data.fileFees,
+            lenderName: data.provider || undefined,
+            startDate: data.startDate || undefined,
+            endDate: data.endDate || undefined,
+            // null, not undefined: an omitted key would leave a previously linked property
+            // attached when the user picks "no linked asset".
+            linkedAccountId: data.linkedAccountId ?? null,
+          },
+        })
+      }
+      onClose()
+    } catch (err) {
+      // The form stays open with what was typed; only the reason is shown.
+      toast.error(
+        getErrorCode(err) === 'ACCOUNT_TAKE_OVER_UNSUPPORTED'
+          ? t('accounts.takeOverUnsupported')
+          : formatApiError(err, t),
+      )
     }
-    onClose()
   }
 
   // Query structural sharing keeps the account object stable across refetches, so the form's
@@ -122,6 +133,7 @@ export function AccountEditDialog({ account, onClose }: { account: Account | nul
       onOpenChange={(open) => { if (!open) onClose() }}
       onSubmit={handleSubmit}
       defaultValues={defaultValues}
+      canTakeOver={account?.canTakeOver}
       accounts={accounts}
       title={t('accounts.editAccount')}
       loading={updateAccount.isPending || updateDebt.isPending}

@@ -1,6 +1,6 @@
 import { Fragment, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Download, RotateCw, Trash2 } from 'lucide-react'
+import { AlertTriangle, Download, RotateCw, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -13,6 +13,7 @@ import { useEbCallLog, useClearEbCallLog } from '@/features/admin/hooks'
 import { localeFromLanguage } from '@/lib/utils'
 import type { EbCallEntry } from '@/features/admin/api'
 import { SettingsCard, StatusText } from '../components/SettingsBlocks'
+import { buildEbCallLogExport, tryPretty } from './ebCallLogExport'
 
 function HttpStatus({ status }: { status: number }) {
   const ok = status >= 200 && status < 300
@@ -20,14 +21,7 @@ function HttpStatus({ status }: { status: number }) {
 }
 
 function exportTxt(entries: EbCallEntry[]) {
-  const lines = entries.map((e, i) => [
-    `── [${i + 1}] ${new Date(e.timestamp).toISOString()} ──────────────────────────────`,
-    `${e.method} ${e.url}`,
-    `HTTP ${e.responseStatus}`,
-    e.requestBody ? `\n>>> REQUEST BODY\n${tryPretty(e.requestBody)}` : '',
-    `\n<<< RESPONSE BODY\n${tryPretty(e.responseBody)}`,
-  ].filter(Boolean).join('\n'))
-  const blob = new Blob([lines.join('\n\n')], { type: 'text/plain' })
+  const blob = new Blob([buildEbCallLogExport(entries)], { type: 'text/plain' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
@@ -36,10 +30,6 @@ function exportTxt(entries: EbCallEntry[]) {
   a.click()
   document.body.removeChild(a)
   URL.revokeObjectURL(url)
-}
-
-function tryPretty(json: string) {
-  try { return JSON.stringify(JSON.parse(json), null, 2) } catch { return json }
 }
 
 function EbCallLogDialog() {
@@ -80,6 +70,11 @@ function EbCallLogDialog() {
         </div>
       </div>
 
+      <p role="note" className="flex items-start gap-3 rounded-xl bg-warning/10 px-4 py-3 text-[13px] leading-5 text-foreground">
+        <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
+        <span>{t('admin.ebDebug.rawDataWarning')}</span>
+      </p>
+
       {isLoading && (
         <p className="py-8 text-center text-sm text-muted-foreground">{t('common.loading')}</p>
       )}
@@ -103,14 +98,25 @@ function EbCallLogDialog() {
             </thead>
             <tbody>
               {data.map((entry, idx) => (
-                <Fragment key={idx}>
+                <Fragment key={`${entry.timestamp}-${idx}`}>
                   <tr
                     className="cursor-pointer border-b border-border last:border-0 hover:bg-muted/50"
                     onClick={() => setExpandedIdx(expandedIdx === idx ? null : idx)}
-                    aria-expanded={expandedIdx === idx}
                   >
                     <td className="px-3 py-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
-                      {new Date(entry.timestamp).toLocaleTimeString(locale)}
+                      <button
+                        type="button"
+                        aria-expanded={expandedIdx === idx}
+                        // The time alone repeats across rows and days: date, method and path tell them apart.
+                        aria-label={`${new Date(entry.timestamp).toLocaleString(locale)} · ${entry.method} ${entry.url.replace('https://api.enablebanking.com', '')}`}
+                        className="rounded-sm text-left hover:text-foreground"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          setExpandedIdx(expandedIdx === idx ? null : idx)
+                        }}
+                      >
+                        {new Date(entry.timestamp).toLocaleTimeString(locale)}
+                      </button>
                     </td>
                     <td className="px-3 py-2 font-mono text-xs font-medium">
                       {entry.method}

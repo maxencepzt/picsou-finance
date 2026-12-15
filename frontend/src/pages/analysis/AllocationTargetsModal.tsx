@@ -1,4 +1,5 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
+import type { Ref } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Lightbulb } from 'lucide-react'
 import {
@@ -12,16 +13,46 @@ import {
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { NumericInput } from '@/components/shared/NumericInput'
-import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { useEssentialExpenseEstimate, useSaveAllocationTargets } from '@/features/analysis/hooks'
+import { useRecurring } from '@/features/budget/hooks'
+import { useMoney } from '@/hooks/use-money'
 import { formatPercent, parseAmount } from '@/lib/utils'
+import { extractErrorMessage } from '@/lib/errors'
 import { cn } from '@/lib/utils'
-import type { AllocationTargets, AllocationTargetsRequest, WealthTier } from '@/types/api'
+import type {
+  AllocationTargets,
+  AllocationTargetsRequest,
+  RecurringCadence,
+  RecurringSeries,
+  WealthTier,
+} from '@/types/api'
 import { TIER_COLORS } from './tier-colors'
 
 /** The four tiers that carry a percentage target; the safety net is an absolute amount. */
 const TARGET_TIERS = ['REAL_ESTATE', 'EQUITY', 'CRYPTO', 'ALTERNATIVE'] as const
 type TargetTier = (typeof TARGET_TIERS)[number]
+
+const MONTHLY_FACTOR: Record<RecurringCadence, number> = {
+  WEEKLY: 52 / 12,
+  BIWEEKLY: 26 / 12,
+  MONTHLY: 1,
+  QUARTERLY: 1 / 3,
+  YEARLY: 1 / 12,
+}
+
+/**
+ * Monthly total of the confirmed recurring expenses. A `STALE` series has missed two periods or
+ * more and the budget leaves it out, so it must not inflate the figure either.
+ */
+function recurringMonthlyExpenses(series: RecurringSeries[]): number {
+  return series
+    .filter((s) => s.status === 'CONFIRMED' && s.runtimeStatus !== 'STALE' && s.expectedAmount < 0)
+    .reduce((sum, s) => sum + Math.abs(s.expectedAmount * (MONTHLY_FACTOR[s.cadence] ?? 1)), 0)
+}
+
+type ExpenseSuggestion =
+  | { source: 'estimate'; amount: number; monthsObserved: number }
+  | { source: 'recurring'; amount: number }
 
 /** parseAmount returns NaN for an empty or half-typed field; every arithmetic here wants 0. */
 function num(raw: string): number {
@@ -39,22 +70,63 @@ function num(raw: string): number {
 function TargetsForm({
   targets,
   saving,
+  error,
+  expensesInputRef,
   onSubmit,
   onClose,
 }: {
   targets: AllocationTargets
   saving: boolean
+  error: string | null
+  expensesInputRef?: Ref<HTMLInputElement>
   onSubmit: (body: AllocationTargetsRequest) => void
   onClose: () => void
 }) {
   const { t } = useTranslation()
+  const money = useMoney()
   const estimate = useEssentialExpenseEstimate(true)
+  const recurring = useRecurring()
 
-  const [expenses, setExpenses] = useState(() =>
-    // Strict equality here put the string "undefined" in the field for anyone who had
-    // never stated their expenses — the API omits the null rather than sending it.
-    targets.monthlyEssentialExpenses == null ? '' : String(targets.monthlyEssentialExpenses),
-  )
+  const hasSavedExpenses = targets.monthlyEssentialExpenses != null
+  const estimatePending = Boolean(estimate.isPending || estimate.isLoading)
+  const estimatedExpenses = useMemo(() => {
+    const raw = estimate.data?.estimate
+    if (raw == null || !Number.isFinite(raw)) return null
+    const rounded = Math.round(raw)
+    return rounded > 0 ? rounded : null
+  }, [estimate.data?.estimate])
+  const recurringExpenses = useMemo(() => {
+    if (!recurring.data) return null
+    const rounded = Math.round(recurringMonthlyExpenses(recurring.data))
+    return rounded > 0 ? rounded : null
+  }, [recurring.data])
+
+  // Single suggestion source: transaction-derived estimate first; recurring series only as a
+  // fallback once the estimate query has settled without a figure.
+  const suggestion: ExpenseSuggestion | null =
+    estimatedExpenses !== null
+      ? {
+          source: 'estimate',
+          amount: estimatedExpenses,
+          monthsObserved: estimate.data?.monthsObserved ?? 0,
+        }
+      : !estimatePending && recurringExpenses !== null
+        ? { source: 'recurring', amount: recurringExpenses }
+        : null
+
+  // null until the user edits the field or applies a suggestion: lets an empty field pick up
+  // the active suggestion as soon as its query resolves, without a setState-in-effect and
+  // without overwriting anything the user already typed.
+  const [expensesDraft, setExpensesDraft] = useState<string | null>(null)
+  const prefilled = !hasSavedExpenses && expensesDraft === null && suggestion !== null
+  const expenses =
+    expensesDraft !== null
+      ? expensesDraft
+      : hasSavedExpenses
+        ? String(targets.monthlyEssentialExpenses)
+        : suggestion !== null
+          ? String(suggestion.amount)
+          : ''
   const [months, setMonths] = useState(() => String(targets.safetyNetMonths))
   const [pcts, setPcts] = useState<Record<TargetTier, string>>(() => ({
     REAL_ESTATE: String(targets.realEstatePct),
@@ -67,15 +139,32 @@ function TargetsForm({
     () => TARGET_TIERS.reduce((acc, tier) => acc + num(pcts[tier]), 0),
     [pcts],
   )
-  const balanced = Math.abs(sum - 100) < 0.005
+  const tiersValid = useMemo(
+    () =>
+      TARGET_TIERS.every((tier) => {
+        const raw = pcts[tier].trim()
+        if (raw === '') return true
+        const parsed = parseAmount(raw)
+        return Number.isFinite(parsed) && parsed >= 0 && parsed <= 100
+      }),
+    [pcts],
+  )
+  const balanced = tiersValid && Math.abs(sum - 100) < 0.005
 
   // An empty field means "I do not know", which the backend stores as null and the score reads
-  // as "unrated". A half-typed one is 0, not NaN — the Save button is what guards the rest.
-  const parsedExpenses = expenses.trim() === '' ? null : num(expenses)
+  // as "unrated". Non-empty values must be finite and >= 0 (matching the backend constraint).
+  const rawParsedExpenses = expenses.trim() === '' ? null : parseAmount(expenses)
+  const expensesValid =
+    rawParsedExpenses === null || (Number.isFinite(rawParsedExpenses) && rawParsedExpenses >= 0)
+  const parsedExpenses = expensesValid ? rawParsedExpenses : null
   const parsedMonths = num(months)
-  const monthsValid = parsedMonths >= 1 && parsedMonths <= 24
+  const monthsValid = Number.isFinite(parsedMonths) && parsedMonths >= 1 && parsedMonths <= 24
 
-  const suggestion = estimate.data?.estimate ?? null
+  const matchesSuggestion =
+    suggestion !== null &&
+    parsedExpenses !== null &&
+    Math.round(parsedExpenses) === suggestion.amount
+  const showSuggestion = suggestion !== null && !matchesSuggestion
 
   function submit() {
     onSubmit({
@@ -94,26 +183,48 @@ function TargetsForm({
         <div className="space-y-2">
           <Label htmlFor="essential-expenses">{t('analysis.targets.expenses')}</Label>
           <NumericInput
+            ref={expensesInputRef}
             id="essential-expenses"
             value={expenses}
             placeholder={t('analysis.targets.expensesPlaceholder')}
-            onChange={(e) => setExpenses(e.target.value)}
+            onChange={(e) => setExpensesDraft(e.target.value)}
           />
-          {suggestion !== null && (
-            <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-              <Lightbulb className="size-4 shrink-0" aria-hidden="true" />
-              <span>
-                {t('analysis.targets.suggestion')}{' '}
-                <CurrencyDisplay value={suggestion} className="text-foreground" />{' '}
-                {t('analysis.targets.suggestionBasis', {
-                  count: estimate.data?.monthsObserved ?? 0,
-                })}
+          {prefilled && suggestion !== null && (
+            <p className="text-sm text-muted-foreground">
+              {suggestion.source === 'estimate'
+                ? t('analysis.targets.estimatePrefillHint', { count: suggestion.monthsObserved })
+                : t('analysis.targets.recurringPrefillHint')}
+            </p>
+          )}
+          {showSuggestion && suggestion !== null && (
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm text-muted-foreground">
+              <span className="flex min-w-0 items-start gap-1.5">
+                <Lightbulb className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <span>
+                  {suggestion.source === 'estimate' ? (
+                    <>
+                      {t('analysis.targets.suggestion')}{' '}
+                      <span className="font-medium text-foreground tabular-nums">
+                        {money.amount(suggestion.amount, undefined, { maximumFractionDigits: 0 })}
+                      </span>{' '}
+                      {t('analysis.targets.suggestionBasis', { count: suggestion.monthsObserved })}
+                    </>
+                  ) : (
+                    <>
+                      {t('analysis.targets.recurringSuggestion')}{' '}
+                      <span className="font-medium text-foreground tabular-nums">
+                        {money.amount(suggestion.amount, undefined, { maximumFractionDigits: 0 })}
+                      </span>
+                    </>
+                  )}
+                </span>
               </span>
               <Button
                 type="button"
                 variant="outline"
                 size="xs"
-                onClick={() => setExpenses(String(suggestion))}
+                className="ml-auto shrink-0"
+                onClick={() => setExpensesDraft(String(suggestion.amount))}
               >
                 {t('analysis.targets.useSuggestion')}
               </Button>
@@ -168,11 +279,17 @@ function TargetsForm({
         </div>
       </div>
 
+      {error && (
+        <p role="alert" className="text-sm text-destructive">
+          {error}
+        </p>
+      )}
+
       <DialogFooter>
         <Button variant="outline" onClick={onClose}>
           {t('common.cancel')}
         </Button>
-        <Button onClick={submit} disabled={!balanced || !monthsValid || saving}>
+        <Button onClick={submit} disabled={!balanced || !expensesValid || !monthsValid || saving}>
           {t('common.save')}
         </Button>
       </DialogFooter>
@@ -180,24 +297,41 @@ function TargetsForm({
   )
 }
 
+export type AllocationTargetsFocusField = 'expenses'
+
 export function AllocationTargetsModal({
   open,
   onOpenChange,
   targets,
+  initialFocus,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   targets: AllocationTargets | undefined
+  initialFocus?: AllocationTargetsFocusField
 }) {
   const { t } = useTranslation()
   // Same reason as HoldingClassificationModal: saving invalidates ['analysis'], the refetch
   // changes the remount key, the form unmounts, and TanStack Query then drops the callbacks
   // passed to mutate(). Owning the mutation here keeps a listener alive to close the dialog.
   const save = useSaveAllocationTargets()
+  const expensesInputRef = useRef<HTMLInputElement>(null)
+  const handleOpenChange = (next: boolean) => {
+    if (!next) save.reset?.()
+    onOpenChange(next)
+  }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+    <Dialog open={open} onOpenChange={handleOpenChange}>
+      <DialogContent
+        className="sm:max-w-lg"
+        onOpenAutoFocus={(event) => {
+          if (initialFocus === 'expenses' && expensesInputRef.current) {
+            event.preventDefault()
+            expensesInputRef.current.focus()
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{t('analysis.targets.title')}</DialogTitle>
           <DialogDescription>{t('analysis.targets.description')}</DialogDescription>
@@ -207,8 +341,10 @@ export function AllocationTargetsModal({
             key={JSON.stringify(targets)}
             targets={targets}
             saving={save.isPending}
-            onSubmit={(body) => save.mutate(body, { onSuccess: () => onOpenChange(false) })}
-            onClose={() => onOpenChange(false)}
+            error={save.error ? extractErrorMessage(save.error, t('common.error')) : null}
+            expensesInputRef={expensesInputRef}
+            onSubmit={(body) => save.mutate(body, { onSuccess: () => handleOpenChange(false) })}
+            onClose={() => handleOpenChange(false)}
           />
         )}
       </DialogContent>

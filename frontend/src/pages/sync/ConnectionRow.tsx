@@ -105,6 +105,7 @@ interface ConnectionRowProps {
 
 /** One connection: mark, name, kind · state · last sync, then its action. */
 export function ConnectionRow({ connection, now, kind, onOpen, info, error, synced, actions, children }: ConnectionRowProps) {
+  const { t } = useTranslation()
   const body = (
     <>
       <ProviderMark name={connection.name} logo={connection.logo} />
@@ -140,6 +141,10 @@ export function ConnectionRow({ connection, now, kind, onOpen, info, error, sync
           <TriangleAlert className="mt-0.5 size-3 shrink-0" aria-hidden />
           {error}
         </p>
+      )}
+      {/* Enable Banking's restricted mode: why the authorised consent shared nothing. */}
+      {connection.status === 'NO_ACCOUNTS' && (
+        <p className="mt-1.5 pl-12 text-xs text-muted-foreground">{t('sync.banks.noAccountsError')}</p>
       )}
       {children}
     </li>

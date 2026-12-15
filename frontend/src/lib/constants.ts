@@ -22,17 +22,19 @@ export const ACCOUNT_TYPES: { value: AccountType; labelKey: string }[] = [
   { value: 'LOAN', labelKey: 'accountTypes.loan' },
   { value: 'CREDIT_CARD', labelKey: 'accountTypes.creditCard' },
   { value: 'PEER_LOAN', labelKey: 'accountTypes.peerLoan' },
+  { value: 'CROWDFUNDING', labelKey: 'accountTypes.crowdfunding' },
   { value: 'OTHER', labelKey: 'accountTypes.other' },
 ]
 
 /**
  * Mirrors `AccountType.isLedger()` on the backend: these types are not cash ledgers. Investment
- * accounts derive their balance from positions; SCPI, property and employee savings are valued.
+ * accounts derive their balance from positions; SCPI, property, crowdfunding and employee savings
+ * are valued.
  * A ledger import cannot target them, and a manual transaction never rewrites their balance.
  */
 export const NON_LEDGER_ACCOUNT_TYPES: AccountType[] = [
   'PEA', 'COMPTE_TITRES', 'CRYPTO', 'ASSURANCE_VIE', 'PER', 'PRECIOUS_METALS', 'BROKERAGE', 'EMPLOYEE_SAVINGS',
-  'REAL_ESTATE', 'SCPI', 'PEER_LOAN',
+  'REAL_ESTATE', 'SCPI', 'PEER_LOAN', 'CROWDFUNDING',
 ]
 
 /**
@@ -44,17 +46,21 @@ export const CASH_ACCOUNT_TYPES: AccountType[] = [
   'CHECKING', 'SAVINGS', 'LEP', 'LIVRET_A', 'LDDS', 'LIVRET_JEUNE', 'PEL', 'CEL',
 ]
 
+/** Mirrors `AccountType::is_investment()` on the backend: accounts that accept manual BUY/SELL lines. */
+export const INVESTMENT_ACCOUNT_TYPES: AccountType[] = [
+  'PEA', 'COMPTE_TITRES', 'CRYPTO', 'ASSURANCE_VIE', 'PER', 'PRECIOUS_METALS', 'BROKERAGE',
+]
+
 /**
  * Account types whose value comes from `account_holding` lines rather than a stored
- * balance — the client-side mirror of the backend's `AccountType.isInvestment()`, plus
- * `EMPLOYEE_SAVINGS`, whose FCPE lines arrive from the Amundi sync rather than from
- * manual BUY/SELL entry.
+ * balance — `INVESTMENT_ACCOUNT_TYPES` plus `EMPLOYEE_SAVINGS`, whose FCPE lines arrive
+ * from the Amundi sync rather than from manual BUY/SELL entry.
  *
  * Lives here because three pages used to keep their own copy, so adding a type meant
  * three chances to forget one.
  */
 export const HOLDING_ACCOUNT_TYPES: AccountType[] = [
-  'PEA', 'COMPTE_TITRES', 'CRYPTO', 'EMPLOYEE_SAVINGS', 'ASSURANCE_VIE', 'PER', 'PRECIOUS_METALS', 'BROKERAGE',
+  ...INVESTMENT_ACCOUNT_TYPES, 'EMPLOYEE_SAVINGS',
 ]
 
 /** Mirrors the backend's `AccountType.isLiability()`: debts, never part of the user's assets. */
@@ -68,7 +74,7 @@ export const LIABILITY_ACCOUNT_TYPES: AccountType[] = ['LOAN', 'CREDIT_CARD']
 export const HOLDINGS_CASH_ACCOUNT_TYPES: AccountType[] = [...CASH_ACCOUNT_TYPES, 'OTHER']
 
 /** Translation key for an account type's display label. */
-export function accountTypeLabelKey(type: AccountType): string {
+export function accountTypeLabelKey(type: AccountType | string): string {
   return ACCOUNT_TYPES.find((t) => t.value === type)?.labelKey ?? 'accountTypes.other'
 }
 
@@ -81,6 +87,7 @@ export function accountTypeLabelKey(type: AccountType): string {
 export const SUPPORTED_CURRENCIES = [
   'EUR', 'USD', 'GBP', 'CHF', 'JPY', 'CAD', 'AUD', 'CNY',
   'SEK', 'NOK', 'DKK', 'NZD', 'HKD', 'SGD', 'PLN',
+  'AED', 'SAR', 'QAR', 'KWD', 'BHD', 'OMR',
 ] as const
 
 export const ACCOUNT_COLORS = [
@@ -158,6 +165,7 @@ export const EXCHANGE_API_PASSPHRASE_MAX_LENGTH = 200
  * "success" can eventually be garbage-collected as a backstop, even if some
  * future logout path forgot to explicitly clear it via queryClient.clear().
  */
+export const SESSION_PROBE_KEY = ['session-probe'] as const
 export const SESSION_PROBE_GC_TIME = 5 * 60 * 1000
 
 const HOUR_MS = 60 * 60 * 1000
@@ -190,4 +198,4 @@ export const VALUATION_FRESHNESS_BOUNDS_MS = { fresh: 35 * DAY_MS, recent: 60 * 
  * that is about the visuals.
  */
 export const SELECT_CONTROL_CLASS =
-  'flex h-10 w-full rounded-xl border border-input bg-input/20 px-4 text-sm outline-none dark:bg-input/30'
+  'flex h-10 w-full rounded-xl border border-input bg-input/20 px-4 text-sm dark:bg-input/30'

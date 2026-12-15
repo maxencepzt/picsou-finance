@@ -215,6 +215,9 @@ test.describe('Phone layout (360px)', () => {
       const cut = await item.evaluate((el) => {
         if (!el.matches(':focus-visible')) return ['not focus-visible']
         const style = getComputedStyle(el)
+        if (style.outlineStyle === 'none' || parseFloat(style.outlineWidth) < 2) {
+          return [`outline suppressed (${style.outlineStyle} ${style.outlineWidth})`]
+        }
         const reach = parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth)
         const box = el.getBoundingClientRect()
         const sides: string[] = []

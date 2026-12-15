@@ -1,6 +1,6 @@
 # Feature: Revolut Sidecar Connector
 
-> Last updated: 2026-11-03
+> Last updated: 2026-12-14
 > Status: ⚠️ Code shipped + unit-tested; live end-to-end coverage still depends on a real Revolut
 > approval session.
 
@@ -22,6 +22,10 @@ The `services/revolut-auth/` sidecar (Python + FastAPI + **Camoufox** = stealth 
   an **automated login** (Camoufox auto-fills phone + passcode; the user approves the push on their
   phone) then harvests. `allowLogin=false` is for unattended scheduler calls: reuse a live profile if
   possible, but return `401 SESSION_EXPIRED` instead of starting a fresh login/mobile approval.
+  A missing profile, missing device cookie or a 401 during the token check ends reuse.
+  A browser or cookie read failure, throttle or unavailable token endpoint stops
+  the sync and leaves the profile in place. A failed token update is never replayed
+  after a navigation interrupts the page. Only GET requests retry in that case.
   Returns `{accounts: [...]}` or `408 APPROVAL_TIMEOUT` / `401 SESSION_EXPIRED` /
   `409 SYNC_IN_PROGRESS` / `503 BROWSER_LAUNCH_FAILED` / `504 LOGIN_SCREEN_TIMEOUT` /
   `403 HUMAN_VERIFICATION_REQUIRED` / `424 UPSTREAM_FORMAT_CHANGED`. The call can block up to ~5 min
@@ -83,6 +87,11 @@ of GBP 200 at a synthetic GBP/EUR rate of 1.20 keeps both snapshot amounts at EU
 when Revolut matches an account previously imported by Enable Banking.
 
 ### Transactions for pockets and vaults
+
+Both parsers look for mirrored legs only among possible transfers. A third
+occurrence of the same id, even a card payment, disqualifies the pair. The
+desktop parser borrows the ids until classification finishes. Requests through
+the shared browser session remain sequential.
 
 The harvest fetches the existing bounded 90-day transaction window for every real
 fiat pocket, including money-boxes/vaults. A vault keeps its persisted money-box
@@ -201,25 +210,28 @@ and while polling for approval; shared app initialization does not replace it.
   and `captcha.py`, and uses `/opt/sidecar-base/entrypoint.sh` with port 8002, display `:99`
   and a `1280x1024x24` Xvfb screen; no local entrypoint is needed.
 - `services/base/pin_camoufox.py` — installs Firefox 152.0.4-beta.30 for the target
-  CPU (`lin.x86_64` or `lin.arm64`), GeoIP and addons once in the base. The GeoIP
-  download uses a direct release asset URL to avoid GitHub API rate limits.
-  `services/base/test_pin_camoufox.py` covers both CPUs and direct downloads.
-- `backend/.../adapter/RevolutAdapter.java` — `SidecarWebClientFactory` client → sidecar `/sync` (480 s
+  CPU (`lin.x86_64` or `lin.arm64`) and pinned addons once in the base (no
+  IP-geolocation database; Revolut sets fixed `fr-FR` / `Europe/Paris` locale and
+  timezone explicitly, like AMEX). `services/base/test_pin_camoufox.py` covers both
+  CPUs and pinned downloads.
+- `backend-rs/src/connectors/revolut/adapter.rs` — `SidecarWebClientFactory` client → sidecar `/sync` (480 s
   timeout) + a best-effort `/progress` poll side-channel relayed into `SyncProgressService`; maps
   `401`/`408`/`409`/`503`. A 401 carrying the `Picsou-Sidecar-Key` challenge is a key mismatch
   (`SIDECAR_UNAUTHORIZED`), never `SESSION_EXPIRED`.
-- `backend/.../service/sync/SyncProgressService.java` — per-member+provider live progress (single-flight
+- `backend-rs/src/connectors/revolut/progress.rs` — per-member+provider live progress (single-flight
   guard, phase/countdown/count, + Revolut's harvested-but-unpersisted discovery held in memory between
   discover and confirm). `dto/{SyncProgress,DiscoveredRevolutAccount}.java`, `service/sync/{SyncProvider,
-  RevolutSyncPhase}.java`, `config/SyncExecutorConfig.java` (`revolutSyncExecutor`).
-- `backend/.../service/RevolutSyncService.java` — `sync` (synchronous, scheduler), `discover` (background
+  RevolutSyncPhase}.java`, `backend-rs/src/connectors/sidecar/jobs.rs` (`revolutSyncExecutor`).
+- `backend-rs/src/connectors/revolut/sync.rs` — `sync` (synchronous, scheduler), `discover` (background
   harvest), `confirmSync(selected, remember, voluntary)` (additive upsert of the selection), IBAN-first upsert.
-- `backend/.../controller/RevolutController.java` — `/api/revolut/{sync→202,sync/progress,sync/confirm,status,session}`.
-- `backend/.../service/DashboardService.java` — excludes pocket children from net-worth AND from the
+- `backend-rs/src/connectors/revolut/mod.rs` — `/api/revolut/{sync→202,sync/progress,sync/confirm,status,session}`.
+- `backend-rs/src/accounts/dashboard.rs` — excludes pocket children from net-worth AND from the
   history account-id set (the latter fixes a double-count once real pocket balances flow).
-- `backend/.../service/FamilyViewService.java` (shared net worth) and `mcp/tools/InsightTools.java` (default
+- `FamilyViewService.java` (shared net worth) and `backend-rs/src/mcp/tools/insights.rs` (default
   account ids) — leave out a pocket whose parent wallet is in the same list; a pocket without it still counts.
-- `backend/.../model/RevolutSession.java`; `db/migration/V48__revolut_session.sql`, `V49__…credentials.sql`.
+- `RevolutSession.java`; `backend-rs/migrations/V48__revolut_session.sql`, `V49__…credentials.sql`,
+  `V161__revolut_session_member_cascade.sql` (and SQLite `V8__revolut_session_member_cascade.sql`,
+  cascading `revolut_session` deletion when its owning `family_member` is removed).
 - `frontend/src/pages/sync/RevolutTab.tsx` — auto-sync tab (live phase → auto-confirm all, no selection).
   Remembered credentials: a status card ("Connecté", last sync, the live phase while busy) with
   *Forget credentials* behind a confirmation and *Sync Revolut*. Otherwise the phase shows in a waiting
@@ -285,7 +297,9 @@ Unattended: `SchedulerService.dailyBankSync → resyncIfSessionActive` → synch
   (tducret/revolut-python), not from a captured payload. A malformed `currency` fails closed
   with `502 INVALID_DATA` for the whole sync, like a malformed amount; an absent one means the
   pocket's (#251). Every fiat leg is read as cents, which is wrong for 0-decimal (JPY) and
-  3-decimal (KWD, BHD) currencies. It does not matter while only EUR legs are booked.
+  3-decimal (KWD, BHD) currencies. It does not matter while only EUR legs are booked. The
+  Desktop WebView parser (`desktop/src-tauri/src/webview_bank/revolut_parsers.rs`) scales each
+  fiat amount by its currency's ISO 4217 minor units instead (0, 2, 3 or 4 decimals).
 - **`/api/retail/wallets` is a dict keyed by account type** (`{PERSONAL:[...], PERSONAL_JOINT:[...],
   YOUTH:[], ...}`), NOT a list, and NOT under a `wallets` key. Each wallet has a `pockets` list.
 - **Money-box balance is nested**: `{"amount": <cents>, "currency": "EUR"}` (not a flat number).
@@ -375,13 +389,19 @@ Unattended: `SchedulerService.dailyBankSync → resyncIfSessionActive` → synch
   its blocking `webRequest` listener intermittently stalls http(s) requests, sometimes for the
   browser's remaining life, which made `Page.set_content` time out waiting for the iframe's load event.
   Human challenge completion and the proposed Camofox runtime evaluation remain follow-up work.
-- **Backend and UI carry the code, not the sentence.** `RevolutAdapter` maps `403`/`424` to
-  `SyncException` with the code as both message and `getCode()`; `RevolutSyncService.friendly()` turns
+- **Backend and UI carry the code, not the sentence.** `RevolutAdapter` maps `401`/`403`/`424` to
+  `SyncException` with the code as both message and `getCode()` (`SESSION_EXPIRED`,
+  `HUMAN_VERIFICATION_REQUIRED`, `UPSTREAM_FORMAT_CHANGED`); `RevolutSyncService.friendly()` turns
   them into English sentences, and `discover` passes the code to `SyncProgressService.error`, which
   exposes it as `SyncProgress.errorCode`. The three Revolut surfaces (Sync tab, Add-account wizard,
   Sync-all row) render `revolutErrorLabel` (`features/sync/revolut-phase.ts`), which translates the code
   (`sync.revolut.errors.*`) and falls back to the English sentence for any other failure. The
   unattended scheduler path keeps its generic `FAILED` result.
+- **On Picsou Desktop, `connected` means a session row exists.** `GET /api/revolut/status` counts
+  already imported wallets as connected in server mode only. On Desktop (`webviewLoginSupported`)
+  the WebView login is the only way in, so after **Forget** the tab must return to the connect
+  card even though the wallets stay; an expired WebView session after a restart reports
+  `SESSION_EXPIRED` and the tab asks to reconnect in the user's language.
 - **6-digit passcode auto-submits** — do not click "Continuer" after typing it (that hung `auto_login`).
 - **One Firefox per profile — serialize per member.** A persistent Camoufox profile can be opened by
   only ONE Firefox process at a time. Two `/sync` calls for the same member (double-click, or the
@@ -408,10 +428,14 @@ Unattended: `SchedulerService.dailyBankSync → resyncIfSessionActive` → synch
   `libgbm1` in the image, the dynamic linker fails to resolve it — surfacing as a misleading
   `Failed to spawn child process ".../glxtest": No such file or directory` rather than a "missing
   shared library" error. The sidecar bounds Camoufox launch to `CAMOUFOX_LAUNCH_TIMEOUT_S` (default
-  60s) instead of Playwright's longer persistent-context timeout. If an existing profile prevents
-  launch, the sidecar moves that profile under `.quarantine/` and retries once with a clean profile.
-  If launch still fails, `/sync` returns flat `503 BROWSER_LAUNCH_FAILED` so the backend logs a
-  controlled connector failure rather than a cancelled reactive response.
+  60s). A headless launch failure returns `503 BROWSER_LAUNCH_FAILED` without
+  moving the profile. During a fresh login only, the sidecar can move a broken
+  profile under `.quarantine/` and retry once with a clean profile.
+  If a profile no longer opens, explicit **Forget** requests
+  `DELETE /session/{member_id}` from the sidecar. It waits for the member's
+  profile lock, removes the active browser profile and clears progress.
+  Imported accounts stay in Picsou. The backend deletes the saved credentials
+  even when the sidecar is offline. In that case, repeat Forget once it is back.
 - **Future phases (Invest / Revolut X)** are separate surfaces with stricter auth: `invest.revolut.com`
   (`/api/retail/trading/accounts`, `/trading-access/portfolios/<id>`, `/trading/v2/users/<id>/SECURITY/allocation`,
   `/trading/transactions`) and `exchange.revolut.com` (Revolut X crypto). Both need extra in-memory headers
@@ -431,8 +455,8 @@ Unattended: `SchedulerService.dailyBankSync → resyncIfSessionActive` → synch
 - `services/base/test_entrypoint.py` covers the shared Xvfb startup, the per-service
   settings declared in each Dockerfile (checked against fixed values), stale display cleanup
   and explicit failures. `services/base/smoke_camoufox.py` checks the installed ELF
-  architecture and launches headless/headful Firefox against offline HTML, resolving a fixed
-  IP through the installed GeoIP database. CI runs both derived non-root images with networking disabled on native
+  architecture and launches headless/headful Firefox against offline HTML without an
+  IP-geolocation database. CI runs both derived non-root images with networking disabled on native
   ARM64 and on AMD64. These checks do not verify bank login compatibility.
 
 - `services/revolut-auth/test_login_screen.py` — fake-page tests of `sync()`: known device /
@@ -446,7 +470,7 @@ Unattended: `SchedulerService.dailyBankSync → resyncIfSessionActive` → synch
 - `RevolutAdapterTest` (`403`/`424` mapping), `RevolutSyncServiceTest` (code + friendly message on
   `discover`/`sync`), `SyncProgressServiceTest` (`errorCode`), and `features/sync/revolut-phase.test.ts`
   plus `SyncAllModal.test.tsx` (translated captcha message, no countdown).
-- `backend/.../service/RevolutSyncServiceTest.java` — sync mapping (pockets/vaults), IBAN dedup vs
+- `RevolutSyncServiceTest.java` — sync mapping (pockets/vaults), IBAN dedup vs
   Enable Banking, transaction dedup, remembered-vs-not credentials, always-upsert session marker row.
 - `SyncServiceCurrencyMatchTest` persists synthetic Enable Banking accounts with a shared IBAN,
   then runs Revolut discovery and confirmation for EUR, GBP, and missing-currency wallets. It

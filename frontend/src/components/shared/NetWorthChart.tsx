@@ -3,10 +3,11 @@ import { useTranslation } from 'react-i18next'
 import { Area, AreaChart, CartesianGrid, Legend, Line, ReferenceLine, XAxis, YAxis } from 'recharts'
 import { type ChartConfig, ChartContainer, ChartTooltip } from '@/components/ui/chart'
 import { TimeRangeSelector, type TimeRange } from '@/components/shared/TimeRangeSelector'
-import { formatDate, localeFromLanguage } from '@/lib/utils'
+import { formatDate, localeFromLanguage, toDate } from '@/lib/utils'
 import { useMoney } from '@/hooks/use-money'
-import { yAxisWidth, AXIS_PROPS } from '@/lib/chart-axis'
+import { fittedTickFormatter, fittedYTicks, ticksWidth, AXIS_PROPS } from '@/lib/chart-axis'
 import { EmptyChartState } from '@/components/shared/EmptyChartState'
+import { Skeleton } from '@/components/ui/skeleton'
 import type { IntradayPoint } from '@/features/dashboard/api'
 
 interface TrajectoryOverlay {
@@ -41,6 +42,11 @@ interface NetWorthChartProps {
   todayMs?: number
   // Optional label for the today reference line.
   todayLabel?: string
+  // Ranges offered by the selector. Defaults to every range.
+  ranges?: readonly TimeRange[]
+  // True while the caller is still fetching `data`: an empty series then shows a
+  // placeholder instead of the "no history" state.
+  loading?: boolean
 }
 
 function NetWorthTooltip({ active, payload, labels, is24H, showGainLoss }: {
@@ -165,33 +171,77 @@ function filterByRange(data: NetWorthChartProps['data'], range: TimeRange) {
     case '1Y': from = new Date(now.getFullYear() - 1, now.getMonth(), now.getDate()); break
     default: return data
   }
-  return data.filter(p => new Date(p.date) >= from)
+  return data.filter(p => toDate(p.date) >= from)
 }
+
+function toAxisDate(value: string | number): Date {
+  return typeof value === 'string' ? toDate(value) : new Date(value)
+}
+
+const DAY_MS = 86_400_000
+const MONTH_ONLY_SPAN_DAYS = 95
 
 // Span-aware formatter -- the X axis is now a time scale fed numeric
 // timestamps, so we pick the format based on the actual visible span rather
 // than the (potentially-misleading) range button. Goals can stretch a short
 // "ALL" view across many months once the projection to deadline is drawn,
 // for example.
-function getXAxisFormatter(range: TimeRange, locale: string, spanMs: number) {
+function getXAxisFormatter(range: TimeRange, locale: string, spanMs: number, includeYear: boolean) {
   if (range === '24H') {
     return (value: string | number) =>
-      new Date(value).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
+      toAxisDate(value).toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit', hour12: false })
   }
-  const day = 86_400_000
-  if (spanMs <= 60 * day) {
+  if (spanMs <= MONTH_ONLY_SPAN_DAYS * DAY_MS) {
     return (value: string | number) =>
-      new Date(value).toLocaleDateString(locale, { day: 'numeric', month: 'short' })
+      toAxisDate(value).toLocaleDateString(locale, { day: 'numeric', month: 'short' })
   }
-  if (spanMs <= 2 * 365 * day) {
+  if (!includeYear) {
     return (value: string | number) =>
-      new Date(value).toLocaleDateString(locale, { month: 'short' })
+      toAxisDate(value).toLocaleDateString(locale, { month: 'short' })
   }
   return (value: string | number) =>
-    new Date(value).toLocaleDateString(locale, { month: 'short', year: '2-digit' })
+    toAxisDate(value).toLocaleDateString(locale, { month: 'short', year: '2-digit' })
 }
 
-export function NetWorthChart({ data, intraday = [], range, onRangeChange, totalLabel, showInvested = true, target, projection, todayMs, todayLabel }: NetWorthChartProps) {
+/**
+ * Explicit first-of-month ticks for multi-month spans (> 95 days), so a month-only
+ * formatter never repeats the same month label across weekly/bi-weekly ticks.
+ * Whenever more than 12 month boundaries fall inside the span (including an exact
+ * 1Y span starting on the 1st of a month), `includeYear` switches labels to
+ * month + 2-digit year so endpoints such as Dec 25 and Dec 26 stay distinct.
+ */
+function buildMonthTicks(startMs: number, endMs: number): { ticks: number[]; includeYear: boolean } | undefined {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs - startMs <= MONTH_ONLY_SPAN_DAYS * DAY_MS) {
+    return undefined
+  }
+  const start = new Date(startMs)
+  let year = start.getFullYear()
+  let month = start.getMonth()
+  if (new Date(year, month, 1).getTime() < startMs) {
+    month += 1
+    if (month > 11) {
+      month = 0
+      year += 1
+    }
+  }
+  const all: number[] = []
+  while (all.length < 600) {
+    const ms = new Date(year, month, 1).getTime()
+    if (ms > endMs) break
+    all.push(ms)
+    month += 1
+    if (month > 11) {
+      month = 0
+      year += 1
+    }
+  }
+  if (all.length === 0) return undefined
+  if (all.length <= 12) return { ticks: all, includeYear: false }
+  const step = [2, 3, 6, 12, 24, 36, 60].find(s => Math.ceil(all.length / s) <= 12) ?? Math.ceil(all.length / 12)
+  return { ticks: all.filter((_, i) => i % step === 0), includeYear: true }
+}
+
+export function NetWorthChart({ data, intraday = [], range, onRangeChange, totalLabel, showInvested = true, target, projection, todayMs, todayLabel, ranges, loading = false }: NetWorthChartProps) {
   const money = useMoney()
   const { t, i18n } = useTranslation()
   const locale = localeFromLanguage(i18n.resolvedLanguage ?? i18n.language)
@@ -200,13 +250,13 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
 
   const targetAt = useMemo(() => {
     if (!target) return null
-    const startMs = new Date(target.startDate).getTime()
-    const endMs = new Date(target.endDate).getTime()
+    const startMs = toDate(target.startDate).getTime()
+    const endMs = toDate(target.endDate).getTime()
     const span = endMs - startMs
     if (!Number.isFinite(span) || span <= 0) return null
     const slope = (target.endValue - target.startValue) / span
     return (iso: string) => {
-      const t = new Date(iso).getTime()
+      const t = toDate(iso).getTime()
       if (!Number.isFinite(t)) return null
       const clamped = Math.min(Math.max(t, startMs), endMs)
       return target.startValue + slope * (clamped - startMs)
@@ -219,13 +269,13 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
   // so the line doesn't drift past the deadline).
   const projectionAt = useMemo(() => {
     if (!projection) return null
-    const startMs = new Date(projection.startDate).getTime()
-    const endMs = new Date(projection.endDate).getTime()
+    const startMs = toDate(projection.startDate).getTime()
+    const endMs = toDate(projection.endDate).getTime()
     const span = endMs - startMs
     if (!Number.isFinite(span) || span <= 0) return null
     const slope = (projection.endValue - projection.startValue) / span
     return (iso: string) => {
-      const t = new Date(iso).getTime()
+      const t = toDate(iso).getTime()
       if (!Number.isFinite(t) || t < startMs) return null
       const clamped = Math.min(t, endMs)
       return projection.startValue + slope * (clamped - startMs)
@@ -253,7 +303,7 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
         }))
       : filterByRange(data, range).map(p => ({
           ...p,
-          dateMs: new Date(p.date).getTime(),
+          dateMs: toDate(p.date).getTime(),
           total: p.total,
         }))
 
@@ -262,7 +312,7 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
     // "savings progress" -- showing them would make the chart misleading.
     const cropped = (() => {
       if (!target) return base
-      const startMs = new Date(target.startDate).getTime()
+      const startMs = toDate(target.startDate).getTime()
       if (!Number.isFinite(startMs)) return base
       return base.filter(p => p.dateMs >= startMs)
     })()
@@ -282,7 +332,7 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
     // category.
     if (target && range === 'ALL' && targetAt) {
       const last = decorated[decorated.length - 1]
-      const deadlineMs = new Date(target.endDate).getTime()
+      const deadlineMs = toDate(target.endDate).getTime()
       const lastMs = last?.dateMs ?? -Infinity
       if (Number.isFinite(deadlineMs) && deadlineMs > lastMs) {
         decorated.push({
@@ -303,10 +353,11 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
     return [filteredData[0].dateMs, filteredData[filteredData.length - 1].dateMs]
   }, [filteredData])
 
-  const yWidth = useMemo(() => yAxisWidth(
+  const yTicks = useMemo(() => fittedYTicks(
     filteredData.flatMap(d => [d.total, showInvested ? d.invested : null, d.target, d.projection].filter(v => typeof v === 'number')),
-    money.tick,
-  ), [filteredData, showInvested, money])
+  ), [filteredData, showInvested])
+  const yFormat = useMemo(() => fittedTickFormatter(yTicks, money), [yTicks, money])
+  const yWidth = useMemo(() => ticksWidth(yTicks, yFormat), [yTicks, yFormat])
 
   const chartConfig = useMemo(() => ({
     total: {
@@ -337,15 +388,20 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
     projection: projection?.label ?? '',
     gainLoss: t('dashboard.gainLoss'),
     locale,
-    currency: 'EUR',
-  }), [t, locale, totalLabel, target?.label, projection?.label])
+    currency: money.currency,
+  }), [money.currency, t, locale, totalLabel, target?.label, projection?.label])
+
+  const monthTicks = useMemo(() => {
+    if (is24H || !xDomain) return undefined
+    return buildMonthTicks(xDomain[0], xDomain[1])
+  }, [is24H, xDomain])
 
   const xAxisFormatter = useMemo(() => {
     const spanMs = xDomain ? xDomain[1] - xDomain[0] : 0
-    return getXAxisFormatter(range, locale, spanMs)
-  }, [range, locale, xDomain])
+    return getXAxisFormatter(range, locale, spanMs, monthTicks?.includeYear ?? false)
+  }, [range, locale, xDomain, monthTicks])
 
-  const isEmpty24H = is24H && filteredData.length === 0
+  const isEmpty = filteredData.length === 0
 
   // The dashed "Capital invested" line is only drawn when the caller opts in
   // AND the data actually carries an `invested` value -- prevents legend lies.
@@ -363,11 +419,13 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
     <div className="flex h-full flex-1 flex-col">
       {onRangeChange && (
         <div className="mb-3 flex justify-end">
-          <TimeRangeSelector value={range} onChange={onRangeChange} />
+          <TimeRangeSelector value={range} onChange={onRangeChange} ranges={ranges} />
         </div>
       )}
-      {isEmpty24H ? (
-        <EmptyChartState />
+      {isEmpty && loading ? (
+        <Skeleton className="h-[250px] w-full rounded-xl" data-testid="net-worth-chart-loading" />
+      ) : isEmpty ? (
+        <EmptyChartState title={is24H ? undefined : t('dashboard.noHistoryForRange')} />
       ) : (
       // The plot keeps 250px even where no parent gives it a definite height (a dialog): its 100%
       // height then resolves to 0 and Recharts draws nothing, which left the holding detail blank.
@@ -390,15 +448,17 @@ export function NetWorthChart({ data, intraday = [], range, onRangeChange, total
           type="number"
           dataKey="dateMs"
           domain={xDomain ?? ['dataMin', 'dataMax']}
+          ticks={monthTicks?.ticks}
           scale="time"
           {...AXIS_PROPS}
           tickFormatter={xAxisFormatter}
         />
         <YAxis
           {...AXIS_PROPS}
-          tickFormatter={money.tick}
+          domain={[yTicks[0], yTicks[yTicks.length - 1]]}
+          ticks={yTicks}
+          tickFormatter={yFormat}
           width={yWidth}
-          tickCount={5}
         />
         <ChartTooltip content={<NetWorthTooltip labels={labels} is24H={is24H} showGainLoss={showInvested} />} />
         <Area

@@ -119,10 +119,11 @@ export function SyncPage() {
   const [searchParams] = useSearchParams()
   const { pathname } = useLocation()
   // Louve Invest's OAuth callback has its own path and belongs to its view; the bank OAuth
-  // callback lands on /sync/callback?code=… with no tab: it belongs to the banks view.
+  // callback lands on /sync/callback?code=… (or ?error=… when the bank refused) with no tab:
+  // it belongs to the banks view.
   const requested = pathname === LOUVE_CALLBACK_PATH
     ? 'louve'
-    : searchParams.get('tab') ?? (searchParams.has('code') ? 'banks' : null)
+    : searchParams.get('tab') ?? (searchParams.has('code') || searchParams.has('error') ? 'banks' : null)
   // An unknown key (an old bookmark) falls back to the overview rather than an empty page.
   const view = isViewKey(requested) ? requested : null
   const top = useRef<HTMLDivElement>(null)

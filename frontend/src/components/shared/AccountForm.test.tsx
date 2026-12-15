@@ -1,6 +1,6 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const { institutionSearch } = vi.hoisted(() => ({
   institutionSearch: { current: { data: undefined as unknown } },
@@ -11,8 +11,12 @@ vi.mock('@/features/sync/hooks', () => ({
   useBankCountries: () => ({ data: ['FR'] }),
 }))
 
+vi.mock('@/features/budget/hooks', () => ({
+  useBudgetSettings: () => ({ data: { logoFetchEnabled: false } }),
+}))
+
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'fr' } }),
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'fr', resolvedLanguage: 'fr' } }),
 }))
 
 vi.stubGlobal('ResizeObserver', class {
@@ -24,8 +28,32 @@ Object.defineProperty(document, 'elementFromPoint', {
   configurable: true,
   value: vi.fn(() => document.body),
 })
+Object.defineProperty(window, 'matchMedia', {
+  configurable: true,
+  writable: true,
+  value: vi.fn((query: string) => ({
+    matches: false,
+    media: query,
+    onchange: null,
+    addListener: vi.fn(),
+    removeListener: vi.fn(),
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    dispatchEvent: vi.fn(),
+  })),
+})
 
 const { AccountForm } = await import('./AccountForm')
+
+// The form's selects are native elements, so choosing an option is a change event.
+const chooseSelectOption = (select: HTMLElement, value: string) =>
+  fireEvent.change(select, { target: { value } })
+const getSelectOptionValues = (select: HTMLElement) =>
+  Array.from((select as HTMLSelectElement).options).map((o) => o.value)
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
 
 const CREDIT_AGRICOLE = {
   id: 'Crédit Agricole::FR::personal',
@@ -90,17 +118,288 @@ describe('AccountForm bank field', () => {
     expect(screen.getByRole('option', { name: 'accountTypes.livretA' })).toBeInTheDocument()
   })
 
+  it('submits an account in a Gulf currency (#718)', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(<AccountForm open onOpenChange={vi.fn()} onSubmit={onSubmit} />)
+
+    const currency = screen.getByLabelText('common.currency')
+    expect(getSelectOptionValues(currency)).toEqual(
+      expect.arrayContaining(['AED', 'SAR', 'QAR', 'KWD', 'BHD', 'OMR']),
+    )
+
+    fireEvent.change(screen.getByLabelText('accounts.accountName'), { target: { value: 'Emirates NBD' } })
+    chooseSelectOption(currency, 'AED')
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ name: 'Emirates NBD', currency: 'AED' })
+  })
+
   it('asks for the amount owed on a credit card, like the remaining capital of a loan', async () => {
     institutionSearch.current = { data: undefined }
     const onSubmit = vi.fn()
     render(<AccountForm open onOpenChange={vi.fn()} onSubmit={onSubmit} />)
 
-    fireEvent.change(screen.getByLabelText('accounts.accountType'), { target: { value: 'CREDIT_CARD' } })
+    chooseSelectOption(screen.getByLabelText('accounts.accountType'), 'CREDIT_CARD')
     fireEvent.change(screen.getByLabelText('accounts.accountName'), { target: { value: 'Card' } })
     fireEvent.change(screen.getByLabelText('accounts.currentDebt'), { target: { value: '800' } })
     fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
 
     await waitFor(() => expect(onSubmit).toHaveBeenCalled())
     expect(onSubmit.mock.calls[0][0]).toMatchObject({ type: 'CREDIT_CARD', currentBalance: 800 })
+  })
+
+  it('lets a member pick a French insurer for a manual assurance vie (#798)', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(<AccountForm open onOpenChange={vi.fn()} onSubmit={onSubmit} defaultValues={{ isManual: true }} />)
+
+    chooseSelectOption(screen.getByLabelText('accounts.accountType'), 'ASSURANCE_VIE')
+    fireEvent.change(screen.getByLabelText('accounts.accountName'), { target: { value: 'Contrat Avenir' } })
+
+    const providerInput = screen.getByLabelText('accounts.provider')
+    expect(providerInput).toHaveAttribute('placeholder', 'accounts.insurerPlaceholder')
+    fireEvent.focus(providerInput)
+    expect(screen.getByRole('list').querySelector('img')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /CNP Assurances/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      name: 'Contrat Avenir',
+      type: 'ASSURANCE_VIE',
+      provider: 'CNP Assurances',
+      institutionId: undefined,
+      isManual: true,
+    })
+  })
+
+  it('explains taking a synced Enable Banking cash account over by hand and submits it as manual (#560)', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        canTakeOver
+        defaultValues={{ name: 'Livret A', type: 'SAVINGS', currentBalance: 1000, isManual: false }}
+      />,
+    )
+
+    expect(screen.getByText('accounts.takeOverHint')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('accounts.manual'))
+    fireEvent.submit(screen.getByLabelText('accounts.accountName').closest('form')!)
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ isManual: true, type: 'SAVINGS' })
+  })
+
+  it('hides the manual toggle and take-over hint on synced accounts that cannot be taken over', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'Bourso Livret', type: 'SAVINGS', currentBalance: 1000, isManual: false }}
+      />,
+    )
+
+    expect(screen.queryByLabelText('accounts.manual')).not.toBeInTheDocument()
+    expect(screen.queryByText('accounts.takeOverHint')).not.toBeInTheDocument()
+    fireEvent.submit(screen.getByLabelText('accounts.accountName').closest('form')!)
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ isManual: false, type: 'SAVINGS' })
+  })
+
+  it('hides the manual toggle and take-over hint on synced investment accounts and drops a ticked flag if switched to PEA', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        canTakeOver
+        defaultValues={{ name: 'Livret A', type: 'SAVINGS', currentBalance: 1000, isManual: false }}
+      />,
+    )
+
+    fireEvent.click(screen.getByLabelText('accounts.manual'))
+    chooseSelectOption(screen.getByLabelText('accounts.accountType'), 'PEA')
+
+    expect(screen.queryByLabelText('accounts.manual')).not.toBeInTheDocument()
+    expect(screen.queryByText('accounts.takeOverHint')).not.toBeInTheDocument()
+    fireEvent.submit(screen.getByLabelText('accounts.accountName').closest('form')!)
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ isManual: false, type: 'PEA' })
+  })
+
+  it('keeps a synced loan synced on edit instead of forcing isManual=true', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'Prêt immo', type: 'LOAN', currentBalance: 120000, isManual: false }}
+      />,
+    )
+
+    expect(screen.queryByLabelText('accounts.manual')).not.toBeInTheDocument()
+    expect(screen.queryByText('accounts.takeOverHint')).not.toBeInTheDocument()
+    fireEvent.submit(screen.getByLabelText('accounts.accountName').closest('form')!)
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ isManual: false, type: 'LOAN' })
+  })
+
+  it('keeps a synced real-estate account synced on edit instead of forcing isManual=true', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'Appartement', type: 'REAL_ESTATE', currentBalance: 250000, isManual: false }}
+      />,
+    )
+
+    expect(screen.queryByLabelText('accounts.manual')).not.toBeInTheDocument()
+    expect(screen.queryByText('accounts.takeOverHint')).not.toBeInTheDocument()
+    fireEvent.submit(screen.getByLabelText('accounts.accountName').closest('form')!)
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ isManual: false, type: 'REAL_ESTATE' })
+  })
+
+  it.each(['REAL_ESTATE', 'LOAN', 'SCPI', 'PEER_LOAN'] as const)(
+    'does not force isManual=true when switching a synced account to %s',
+    async (targetType) => {
+      institutionSearch.current = { data: undefined }
+      const onSubmit = vi.fn()
+      render(
+        <AccountForm
+          open
+          onOpenChange={vi.fn()}
+          onSubmit={onSubmit}
+          canTakeOver
+          defaultValues={{ name: 'Livret A', type: 'SAVINGS', currentBalance: 1000, isManual: false }}
+        />,
+      )
+
+      // Even if Manual was ticked before switching away from a cash-ledger type, switching to a
+      // manual-only type hides the toggle and must submit isManual=false.
+      fireEvent.click(screen.getByLabelText('accounts.manual'))
+      chooseSelectOption(screen.getByLabelText('accounts.accountType'), targetType)
+
+      expect(screen.queryByLabelText('accounts.manual')).not.toBeInTheDocument()
+      expect(screen.queryByText('accounts.takeOverHint')).not.toBeInTheDocument()
+      const nameLabel = targetType === 'PEER_LOAN' ? 'accounts.beneficiary' : 'accounts.accountName'
+      fireEvent.submit(screen.getByLabelText(nameLabel).closest('form')!)
+
+      await waitFor(() => expect(onSubmit).toHaveBeenCalled())
+      expect(onSubmit.mock.calls[0][0]).toMatchObject({ isManual: false, type: targetType })
+    },
+  )
+
+  it('shows no take-over hint on a manual account', () => {
+    institutionSearch.current = { data: undefined }
+    render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={vi.fn()}
+        defaultValues={{ name: 'Livret A', type: 'SAVINGS', isManual: true }}
+      />,
+    )
+    expect(screen.queryByText('accounts.takeOverHint')).not.toBeInTheDocument()
+  })
+
+  it('preserves unsaved edits when defaultValues refreshes while open, and reloads fresh values on reopen', () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    const { rerender } = render(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'PEA', currentBalance: 1000 }}
+      />,
+    )
+
+    const nameInput = screen.getByLabelText('accounts.accountName') as HTMLInputElement
+    expect(nameInput.value).toBe('PEA')
+
+    fireEvent.change(nameInput, { target: { value: 'PEA Renamed' } })
+    expect(nameInput.value).toBe('PEA Renamed')
+
+    // Simulate a background refetch producing a new defaultValues object while the modal is open.
+    rerender(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'PEA', currentBalance: 1050 }}
+      />,
+    )
+    expect((screen.getByLabelText('accounts.accountName') as HTMLInputElement).value).toBe('PEA Renamed')
+
+    // Closing and reopening should mount fresh with the latest server values.
+    rerender(
+      <AccountForm
+        open={false}
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'PEA Updated', currentBalance: 1050 }}
+      />,
+    )
+    rerender(
+      <AccountForm
+        open
+        onOpenChange={vi.fn()}
+        onSubmit={onSubmit}
+        defaultValues={{ name: 'PEA Updated', currentBalance: 1050 }}
+      />,
+    )
+    expect((screen.getByLabelText('accounts.accountName') as HTMLInputElement).value).toBe('PEA Updated')
+  })
+
+  it('shows a validation error alert when balance is negative instead of silently blocking submit', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(<AccountForm open onOpenChange={vi.fn()} onSubmit={onSubmit} />)
+
+    fireEvent.change(screen.getByLabelText('accounts.accountName'), { target: { value: 'Compte courant' } })
+    fireEvent.change(screen.getByLabelText('accounts.balance'), { target: { value: '-150,50' } })
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+
+    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument())
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('submits boolean isManual=true for LOAN and REAL_ESTATE accounts without mutating the checkbox on type switch back', async () => {
+    institutionSearch.current = { data: undefined }
+    const onSubmit = vi.fn()
+    render(<AccountForm open onOpenChange={vi.fn()} onSubmit={onSubmit} />)
+
+    fireEvent.change(screen.getByLabelText('accounts.accountName'), { target: { value: 'Appartement' } })
+    chooseSelectOption(screen.getByLabelText('accounts.accountType'), 'REAL_ESTATE')
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ type: 'REAL_ESTATE', isManual: true })
+    expect(typeof onSubmit.mock.calls[0][0].isManual).toBe('boolean')
+
+    // Switching back to CHECKING keeps the unchecked manual toggle intact.
+    chooseSelectOption(screen.getByLabelText('accounts.accountType'), 'CHECKING')
+    expect(screen.getByLabelText('accounts.manual')).not.toBeChecked()
   })
 })

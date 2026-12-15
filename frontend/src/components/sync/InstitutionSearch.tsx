@@ -5,11 +5,12 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Card, CardContent } from '@/components/ui/card'
 import { BankCountrySelect, DEFAULT_BANK_COUNTRY } from '@/components/shared/BankCountrySelect'
-import { PanelError, PanelLoading } from '@/components/sync/ProviderPanel'
+import { PanelError, PanelIntro, PanelLoading } from '@/components/sync/ProviderPanel'
 import { ProviderMark } from '@/components/shared/ProviderMark'
 import { AlertTriangle, Search } from 'lucide-react'
 import { extractErrorMessage, formatApiError, getErrorCode, getErrorDetail } from '@/lib/errors'
 import { useBankCountries, useSearchInstitutions } from '@/features/sync/hooks'
+import { selectIsAdvancedMode, useAppStore } from '@/stores/app-store'
 import { useAuthStore } from '@/stores/auth-store'
 
 function isEnableBankingNotConfigured(err: unknown): boolean {
@@ -32,6 +33,8 @@ export function InstitutionSearch({ onConnect, connecting, layout }: Institution
   const { t } = useTranslation()
   const modal = layout === 'modal'
   const isAdmin = useAuthStore((s) => s.user?.role) === 'ADMIN'
+  const isAdvancedMode = useAppStore(selectIsAdvancedMode)
+  const showAdminConfig = isAdmin && isAdvancedMode
   const [searchQuery, setSearchQuery] = useState('')
   const [country, setCountry] = useState(DEFAULT_BANK_COUNTRY)
 
@@ -47,6 +50,7 @@ export function InstitutionSearch({ onConnect, connecting, layout }: Institution
     !hasCountries && countriesFailed && isEnableBankingNotConfigured(countriesError)
   const showCountriesLoadError =
     !hasCountries && !enableBankingNotConfigured && (countriesFailed || countriesLoaded)
+  const showRestrictedModeNote = countriesLoaded && hasCountries && !enableBankingNotConfigured
 
   const {
     data: institutions,
@@ -112,10 +116,10 @@ export function InstitutionSearch({ onConnect, connecting, layout }: Institution
         <div role="alert" className="flex items-start gap-3 rounded-xl bg-warning/10 px-3 py-2.5 text-sm text-foreground">
           <AlertTriangle className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
           <span className="flex-1 text-pretty">
-            {t(isAdmin ? 'sync.banks.notConfigured' : 'sync.banks.notConfiguredMember')}
+            {t(showAdminConfig ? 'sync.banks.notConfigured' : 'sync.banks.notConfiguredMember')}
           </span>
           {/* Members cannot open Administration: they are asked to contact the administrator. */}
-          {isAdmin && (
+          {showAdminConfig && (
             <Button variant="outline" size="xs" asChild className="-my-1 shrink-0 pointer-coarse:h-10">
               <a href="/admin#enable-banking">{t('sync.banks.configureEnableBanking')}</a>
             </Button>
@@ -127,6 +131,10 @@ export function InstitutionSearch({ onConnect, connecting, layout }: Institution
         <p role="alert" className="px-1 text-xs text-destructive">
           {t('sync.banks.countriesLoadError')}
         </p>
+      )}
+
+      {showRestrictedModeNote && (
+        <PanelIntro>{t('sync.banks.restrictedModeNote')}</PanelIntro>
       )}
 
       {searchLoading && <PanelLoading />}

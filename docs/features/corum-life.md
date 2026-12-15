@@ -37,24 +37,24 @@ validates both parts, then writes both in one transaction.
   kept for one release), `_select_contracts`, `_read_operations`
 - `services/corum-auth/Dockerfile` — copies `life_parser.py`; a missing `COPY` breaks the import
   at startup
-- `backend/.../adapter/CorumAdapter.java` — `Portfolio`, `LifeContract`, `LifeHolding`; `fetchPortfolio`, 120 s timeout, refuses any
+- `backend-rs/src/connectors/corum/adapter.rs` — `Portfolio`, `LifeContract`, `LifeHolding`; `fetchPortfolio`, 120 s timeout, refuses any
   contract the sidecar did not certify
-- `backend/.../service/CorumSyncService.java` — `validatePortfolio`, `commitPortfolio`
-- `backend/.../service/CorumLifeWriter.java` — `validate` and `write`, adoption
-- `backend/.../service/CorumLifeOperationWriter.java` — operations to transactions, reconcile
+- `backend-rs/src/connectors/corum/mod.rs` — `validatePortfolio`, `commitPortfolio`
+- `backend-rs/src/connectors/corum/life.rs` — `validate` and `write`, adoption
+- `backend-rs/src/connectors/corum/operations.rs` — operations to transactions, reconcile
   (`Propagation.MANDATORY`)
-- `backend/src/main/resources/db/migration/V126__transaction_budget_neutral.sql` —
+- `backend-rs/migrations/V126__transaction_budget_neutral.sql` —
   `transaction.budget_neutral`
-- `backend/.../service/SyncValues.java` — `linesClose`, shared with BoursoBank
-- `backend/.../service/AccountService.java` — `isProviderValued` / `isSyncedCorumLife`: non-manual
+- `SyncValues.java` — `linesClose`, shared with BoursoBank
+- `AccountService.java` — `isProviderValued` / `isSyncedCorumLife`: non-manual
   accounts whose `externalAccountId` starts with `Account.CORUM_LIFE_EXTERNAL_ID_PREFIX`
-- `backend/src/main/resources/db/migration/V124__corum_session_life_ambiguous.sql` —
+- `backend-rs/migrations/V124__corum_session_life_ambiguous.sql` —
   `corum_session.last_sync_life_ambiguous` (copied into `sidecar_session` by V142), exposed as `lifeAmbiguousCount` in the CORUM status
-- `backend/src/main/resources/db/migration/V125__corum_life_contract_facts.sql` — the contract
+- `backend-rs/migrations/V125__corum_life_contract_facts.sql` — the contract
   facts on `account` and `account_holding.provider_wealth_tier`
-- `backend/.../service/AccountService.java` — `valuation`: the contract's value and net invested
+- `AccountService.java` — `valuation`: the contract's value and net invested
   pair; `HistoryService.buildIntradayHistory` takes the same pair
-- `backend/.../service/WealthPyramidService.java` — `tierFor`; `PortfolioDiversificationService`
+- `backend-rs/src/accounts/analysis/pyramid.rs` — `tierFor`; `PortfolioDiversificationService`
   leaves out lines tiered elsewhere
 - `frontend/src/components/sync/CorumLifeSyncSummary.tsx` — accounts written by the last run
 - `frontend/src/components/sync/CorumPanel.tsx` — shows the SCPI summary and the Life summary
@@ -288,9 +288,12 @@ contract's list is treated as `null`, so its stored rows are kept and its valuat
   with an account filter); `DividendReceiptService.classifyRecent` skips them. The coupons still
   list under dividends received, flagged out of the budget like every locked-wrapper dividend.
   The account export (`TransactionsExporter`) keeps them: it is the account's data.
-- `TransactionResponse.budgetNeutral` carries the flag to the UI. A neutral or synced
-  `CORUM-LIFE-` ticker row is labelled by its type everywhere (a manual BUY/SELL on such a line
-  keeps its trade label); a payment (`scheduledPayment`, `subscription`)
+- `TransactionResponse.budgetNeutral` carries the flag to the UI. A neutral row whose type is a
+  known CORUM operation, or a synced `CORUM-LIFE-` ticker row, is labelled by its type everywhere
+  (a manual BUY/SELL on such a line keeps its trade label); a neutral row of an unknown type is
+  labelled only on a `CORUM` account, since other rows are neutral too (an immediate-debit card's
+  purchases, #667). A CORUM operation's badge reads "Inside the contract"; any other neutral row's
+  reads "Not in budget". A payment (`scheduledPayment`, `subscription`) is labelled
   only on its own account page, where `TransactionsList` gets `accountProvider` and the row is
   synced on a `CORUM` account: those type names are no proof of origin on their own. Lists that
   span accounts show the synced description ("Scheduled payment").

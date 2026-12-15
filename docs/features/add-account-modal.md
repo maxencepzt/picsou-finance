@@ -1,6 +1,6 @@
 # Feature: Add Account Modal
 
-> Last updated: 2026-11-03
+> Last updated: 2026-11-28
 
 ## Context
 
@@ -15,6 +15,7 @@ The `AddAccountModal` is a state-machine dialog with two levels:
 
 ### Key files
 
+- `frontend/src/features/sync/connector-catalog.ts` — single source of truth for connector metadata, descriptions, search keywords, and `matchesConnectorSearch` shared by `SyncPage` and `AddAccountModal`
 - `frontend/src/components/shared/AddAccountModal.tsx` — dialog shell: the steps are catalog keys (the `/sync` `?tab=` keys); `WIZARD_STEPS` maps the guided flows, `PANEL_STEPS` renders every Panel-only step (Back button + `<XPanel onConnected={handleDone} />`, CMES and CIC included) from one table
 - `frontend/src/pages/sync/catalog.ts` + `ProviderCatalog.tsx` — the provider list and the catalog component shared with the Sync page
 - `frontend/src/components/shared/AddAccountWizards.tsx` — the modal-only wrappers (`BankWizard`, `ExchangeWizard`, `WalletWizard`, `TradeRepublicWizard`, `RevolutWizard`, `FinaryWizard`) plus `BackButton` / `SuccessState`. They hold what is specific to the modal (Back button, success screen, banner style); the flows themselves are the shared components below
@@ -28,6 +29,7 @@ The modal and the `/sync` tabs render the same components, so a fix lands on bot
 
 | Shared piece | Used by the modal in | Used by the Sync page in |
 |---|---|---|
+| `features/sync/connector-catalog.ts` (`CONNECTOR_CATALOG`, `ADD_ACCOUNT_SOURCES`, `matchesConnectorSearch`) | selector grid + search | left/mobile connector list + search |
 | `pages/sync/ProviderCatalog.tsx` | the selector | the "Add a connection" card |
 | `components/sync/*Panel.tsx` (IBKR, SimpleFIN, Wise, Bourso, Caisse d'Epargne, Banque Populaire, Bourse Direct, DEGIRO, Amundi, CMES, CIC, Fortuneo, Amex, CORUM, Sofidy, Louve Invest) | `PANEL_STEPS` | the matching `*Tab` |
 | `components/sync/InstitutionSearch.tsx` | `BankWizard` (`layout="modal"`) | `BankSyncTab` (`layout="page"`) |
@@ -114,8 +116,15 @@ sends its catalog id alongside, which is what lets the backend resolve a logo fo
 connector syncs — see [bank-logos.md](./bank-logos.md#the-bank-a-manual-account-names). A loan's
 lender field is the same control on the same form value: a loan's provider *is* its bank.
 
-It never blocks on the search. An unconfigured or failing catalog simply shows no suggestions,
-and the typed name is saved as before.
+When the selected account type is `ASSURANCE_VIE` or `PER`, `BankPicker` also opens a curated
+list of major French insurers (CNP Assurances, Suravenir, Groupama, Abeille Assurances, Generali,
+Spirica, AXA, Allianz, Predica, Cardif, Sogecap, MACIF, MAIF, Apicil, SwissLife, AG2R La Mondiale)
+defined in `frontend/src/lib/provider-logos.ts`, available even when Enable Banking is not
+configured. Picking one saves its canonical name as `provider` without an `institutionId`, and the
+account card displays the neutral color avatar fallback.
+
+It never blocks on the search. An unconfigured or failing catalog simply shows no Enable Banking
+suggestions, and the typed or picked name is saved as before.
 
 ### Account type labels
 
@@ -176,8 +185,9 @@ assurance-vie and carries an opening date.
 
 - `frontend/src/lib/utils.test.ts` — `formatCurrency` regression case: an invalid code does not throw
   and the raw code appears in the output (issue #9).
+- `frontend/src/features/sync/connector-catalog.test.ts` — locale parity for all catalog keys, search parity between SyncPage and AddAccountModal, case-insensitive `"ibkr"` and alias keyword matching.
 - `frontend/src/components/shared/AddAccountModal.test.tsx` — Trade Republic wizard regression cases; exchange, bank and Finary wizard cases; Bourse Direct, Amundi, IBKR, SimpleFIN, Wise, Amex, CORUM, Sofidy, Louve Invest, CMES and CIC wizard flow tests (mock panel → `onOpenChange(false)`); catalog search, category filter, manual choice first, Actual/HomeBank routed to their Sync view.
-- `backend/src/test/java/com/picsou/validation/CurrencyValidatorTest.java` — accepts valid ISO 4217
+- `CurrencyValidatorTest.java` — accepts valid ISO 4217
   codes, rejects unknown ones, leaves null/blank to `@NotBlank`.
 
 ## Links

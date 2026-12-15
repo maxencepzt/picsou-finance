@@ -1,165 +1,50 @@
-"""Read-only American Express France authentication and accounts sidecar.
+"""Read-only American Express France sidecar: remote-browser login and accounts.
 
-Camoufox (stealth Firefox) drives login and the SMS/e-mail one-time-code
-second factor AMEX's `two-step-verification/verify` page offers (no app
-push there -- confirmed live, see `_wait_for_login_outcome`). Once
-authenticated, the session's cookies are handed to httpx to call AMEX's
-internal servicing APIs directly -- lighter than keeping the browser alive
-for every account read. Credentials, one-time codes, cookies and raw
-financial responses are never logged.
+Login (`/remote/*`, remote.py): the card member drives a real Firefox, with no
+automation protocol attached, through a VNC view the backend relays. Akamai Bot
+Manager refuses the login POST of a scripted browser (Camoufox, Playwright,
+#604); a plain Firefox a person types into passes, 2FA included. Once the
+profile's session store shows the dashboard, its cookies are read and handed
+back as `sessionState`.
 
-Why Camoufox (stealth Firefox) and not plain Playwright Chromium:
-  Live investigation with fake credentials found the #loginSubmit click
-  firing correctly and AMEX's own login POST
-  (myca/logon/emea/action/login) leaving a plain headless Playwright
-  Chromium browser, but Akamai Bot Manager answering every attempt with an
-  unheadered 403 that Chrome's CORS layer surfaces as net::ERR_FAILED --
-  the page never sees a response at all, headless or not, UA spoofing and
-  navigator.webdriver patches included. Revolut's sidecar hit the same
-  class of Akamai/anti-bot block and fixed it by swapping in Camoufox, a
-  real Firefox engine with engine-level fingerprint spoofing (see
-  services/revolut-auth/main.py); this sidecar follows the same fix rather
-  than re-inventing Chromium-specific stealth flags that Akamai already
-  defeats.
+Accounts (`/accounts`): those cookies go to httpx, which calls AMEX's internal
+servicing APIs directly. Credentials, one-time codes, cookies and raw financial
+responses are never logged.
 """
 
-import asyncio
 import json
 import re
-import time
-import uuid
+from collections.abc import Callable
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
 import httpx
-from camoufox.async_api import AsyncCamoufox
 from fastapi import HTTPException
-from picsou_sidecar import PendingStore, configure_logging, create_app
+from picsou_sidecar import configure_logging, create_app, upstream_unavailable
+from picsou_sidecar.renewal import RenewalOnly, renewal_or_raise
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from playwright.async_api import (
-    Browser,
-    BrowserContext,
-    Error as PlaywrightError,
-    Page,
+
+import hardening
+import remote
+from session import (
+    ACCOUNT_TOKEN_HEADER,
+    MEMBER_PATH,
+    account_token_from_member_payload as _account_token_from_member_payload,
+    new_client as _new_client,
+    serialize_cookies as _serialize_cookies,
 )
 
 log = configure_logging("amex-auth")
 
-LOGIN_URL = "https://www.americanexpress.com/fr-fr/account/login/"
-API_BASE_URL = "https://global.americanexpress.com"
 BALANCES_PATH = (
     "/api/servicing/v1/financials/balances"
     "?extended_details=deferred,non_deferred,pay_in_full,pay_over_time,early_pay"
 )
 TRANSACTIONS_PATH = "/api/servicing/v1/financials/transactions"
 TRANSACTION_PAGE_SIZE = 100
-MEMBER_PATH = "/api/servicing/v1/member"
-
-# AMEX's servicing APIs (balances/transactions) 400 without this header
-# identifying which card the SPA is asking about -- see _account_token below
-# for how it's obtained after login.
-ACCOUNT_TOKEN_HEADER = "account_token"
-# Matches the Camoufox (real Firefox) fingerprint used for login, so the
-# httpx follow-up calls look like the same browser session to AMEX.
-FIREFOX_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
-)
-ACCOUNT_TOKEN_CAPTURE_TIMEOUT_SECONDS = 10.0
-
-USERID_FIELD_SELECTOR = "#eliloUserID"
-PASSWORD_FIELD_SELECTOR = "#eliloPassword"
-SUBMIT_BUTTON_SELECTOR = "#loginSubmit"
-# The login form is not in the server HTML: a client-side module from
-# aexp-static.com renders it, measured at 1.6 s to 16 s, and that module load
-# sometimes fails outright (#482). One reload recovers a failed load.
-LOGIN_FORM_TIMEOUT_MS = 20_000
-LOGIN_FORM_ATTEMPTS = 2
-LOGIN_FORM_POLL_SECONDS = 0.5
-# The module's two files (script and locale JSON) are both named one-identity-login.*;
-# other assets under that path do not gate the form.
-LOGIN_MODULE_URL_MARKER = "/one-identity-login/"
-LOGIN_MODULE_FILE_PREFIX = "one-identity-login."
-COOKIE_BANNER_DECLINE_SELECTOR = "#user-consent-management-granular-banner-decline-all-button"
-# Live (#568): a visible, enabled, stable decline button still missed a 2 s click.
-COOKIE_BANNER_CLICK_TIMEOUT_MS = 5_000
-LOGIN_RESULT_TIMEOUT_SECONDS = 30
-# AMEX's own login request, sent by the page on submit. Akamai Bot Manager refuses a
-# login it scores as a bot by answering this request 403; the page then retries it
-# and shows nothing (live 2026-11-10: six 403 in a row, no error, no captcha).
-LOGIN_POST_PATH = "/myca/logon/emea/action/login"
-# ponytail: two consecutive 403s, one is tolerated as a flake; raise if a real login
-# is ever seen recovering after two.
-LOGIN_BLOCKED_AFTER_403S = 2
-
-# Verify page (two-step-verification/verify): pick the SMS/e-mail option,
-# click through any intermediate confirm step, then find the OTP input.
-# Each wait stays well under the Java adapter's 90s /initiate budget.
-VERIFY_OPTION_TIMEOUT_MS = 15_000
-VERIFY_CONTINUE_TIMEOUT_MS = 5_000
-VERIFY_OTP_INPUT_TIMEOUT_MS = 15_000
-OPTION_BUTTON_SELECTOR = "button[data-testid=option-button]"
-OPTION_HEADING_SELECTOR = "[data-testid=select-button-heading]"
-# Current verify page: one radio per channel, id "channel_<masked value>-<uuid>",
-# labelled with the masked phone number or masked e-mail address.
-CHANNEL_RADIO_SELECTOR = "input[type=radio][id^=channel_]"
-OTP_INPUT_SELECTORS = (
-    "input[autocomplete='one-time-code']",
-    "input[type=tel]",
-    "input[inputmode=numeric]",
-)
-OTP_SUBMIT_TEXT_PATTERN = re.compile(
-    r"v[ée]rifier|valider|continuer|confirmer", re.IGNORECASE
-)
-# Buttons that look like a submit but aren't -- must never be clicked when
-# looking for the OTP submit action.
-OTP_SUBMIT_EXCLUDE_PATTERN = re.compile(
-    r"renvoyer|resend|annuler|cancel|retour|back", re.IGNORECASE
-)
-# Method -> substring the option heading must contain, matched case-insensitively
-# against the confirmed French copy ("Code à usage unique (SMS)" / "... (e-mail)").
-METHOD_HEADING_SUBSTRINGS = {"sms": "sms", "email": "e-mail"}
-
-# Post-OTP "Appareil de confiance" (trusted device) interstitial: AMEX shows
-# this after accepting the code, asking to remember the device. We never tick
-# the checkbox or name the device (browser is ephemeral) -- just click
-# through with "Continuer" so the poll loop can reach the dashboard.
-TRUST_DEVICE_CHECKBOX_SELECTOR = "[data-testid=trust-device]"
-TRUST_DEVICE_CONTINUE_PATTERN = re.compile(r"^\s*continuer\s*$", re.IGNORECASE)
-
-OTP_POLL_SECONDS = 1.0
-# Submitting an OTP is a single round-trip, not a human approving a push on
-# their phone -- much shorter than the old app-push wait, but still generous
-# for a slow page render.
-OTP_RESULT_TIMEOUT_SECONDS = 30
-REQUEST_TIMEOUT_SECONDS = 30.0
-
-PENDING_TTL_SECONDS = 600
-PENDING_SWEEP_SECONDS = 30
-RESOURCE_CLOSE_TIMEOUT_SECONDS = 5
-# Every pending SafeKey approval pins a whole browser. Cheap next to the
-# provider's own throttle, but this still bounds the service in aggregate.
-MAX_PENDING = 16
 
 
 # ─── Contract ───────────────────────────────────────────────────────────────
-
-
-class InitiateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    userId: str = Field(min_length=1, max_length=100)
-    password: str = Field(min_length=1, max_length=100)
-    # AMEX's verify page offers one one-time-code method per channel, no app
-    # push (see module docstring) -- the caller picks which channel AMEX
-    # should send the code to.
-    method: Literal["sms", "email"]
-
-
-class CompleteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    processId: str = Field(min_length=1, max_length=100)
-    otp: str = Field(min_length=4, max_length=10, pattern=r"^\d+$")
 
 
 class AccountsRequest(BaseModel):
@@ -206,901 +91,18 @@ class AccountPayload(BaseModel):
     snapshotComplete: Literal[True]
 
 
-class InitiateResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    processId: str | None
-    mfaRequired: bool
-    mfaType: str | None
-    sessionState: str | None
-
-
-class SessionResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    sessionState: str
-
-
-# ─── Pending second factors ─────────────────────────────────────────────────
-
-
-async def _close_resources(
-    context: BrowserContext | None,
-    browser: Browser | None,
-    camoufox: AsyncCamoufox | None,
-) -> None:
-    for resource, close_method in (
-        (context, "close"),
-        (browser, "close"),
-    ):
-        if resource is None:
-            continue
-        try:
-            await asyncio.wait_for(
-                getattr(resource, close_method)(),
-                timeout=RESOURCE_CLOSE_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            log.warning("AMEX browser resource cleanup failed")
-    if camoufox is not None:
-        try:
-            await asyncio.wait_for(
-                camoufox.__aexit__(None, None, None),
-                timeout=RESOURCE_CLOSE_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            log.warning("AMEX clean-up wait failed")
-
-
-async def _dispose_pending_state(state: dict[str, Any]) -> None:
-    await _close_resources(state.get("context"), state.get("browser"), state.get("camoufox"))
-
-
-_pending = PendingStore(
-    dispose=_dispose_pending_state,
-    log=log,
-    ttl_seconds=PENDING_TTL_SECONDS,
-    sweep_seconds=PENDING_SWEEP_SECONDS,
-    max_size=MAX_PENDING,
-)
+hardening.make_undumpable()
 app = create_app(
     request_log=(log, "AMEX"),
-    background=_pending,
+    background=remote.attempts,
     validation_detail="INVALID_DATA",
 )
-
-
-# ─── Login / SafeKey ────────────────────────────────────────────────────────
-
-
-async def _dashboard_reached(page: Page) -> bool:
-    return "/myca/" in page.url or "/dashboard" in page.url
-
-
-# The exact copy AMEX renders on the login page for rejected credentials,
-# confirmed live against production with fake credentials (see
-# _wait_for_login_outcome's docstring for how it was captured). Matched as
-# a substring against visible page text rather than a build-hashed
-# selector, which AMEX's own front end doesn't expose reliably either.
-INVALID_CREDENTIALS_TEXT = "code utilisateur ou le mot de passe est erron"
-
-
-async def _invalid_credentials_visible(page: Page) -> bool:
-    try:
-        alerts = await page.query_selector_all(
-            "[role=alert], .alert, [class*=error], [data-testid*=error]"
-        )
-    except PlaywrightError:
-        return False
-    for el in alerts:
-        try:
-            text = (await el.inner_text()).strip().lower()
-        except PlaywrightError:
-            continue
-        if INVALID_CREDENTIALS_TEXT in text:
-            return True
-    return False
-
-
-async def _otp_challenge_visible(page: Page) -> bool:
-    """True once AMEX has moved off the login form onto the verify page.
-
-    AMEX renders the SMS/e-mail one-time-code challenge without the login
-    fields still on screen, so their absence together with a URL that has
-    left the login page is the signal used here, rather than a
-    build-hashed selector.
-    """
-    if await _dashboard_reached(page):
-        return False
-    if LOGIN_URL.rstrip("/") in page.url:
-        try:
-            return await page.locator(USERID_FIELD_SELECTOR).count() == 0
-        except PlaywrightError:
-            return False
-    return True
-
-
-async def _wait_for_login_outcome(
-    page: Page, timeout_seconds: int, login_post: "_LoginPostWatch | None" = None
-) -> str:
-    """Poll for the known post-submit outcomes.
-
-    Returns "success", "verify" (the SMS/e-mail method-selection challenge
-    appeared), "invalid" (AMEX's own bad-credentials message rendered on
-    the login page), "blocked" (Akamai answered the login request 403
-    LOGIN_BLOCKED_AFTER_403S times in a row, see LOGIN_POST_PATH), or
-    "timeout" (none of the above within the deadline).
-
-    A "timeout" is NOT proof of bad credentials: live investigation with
-    fake credentials found the #loginSubmit click firing correctly and
-    AMEX's own login POST (myca/logon/emea/action/login) leaving the
-    browser, but Akamai Bot Manager answering it with an unheadered 403
-    that Chrome's CORS layer reports to Playwright as net::ERR_FAILED with
-    no response ever reaching the page -- the exact same shape a slow or
-    blocked network produces. That fingerprint block was fixed by
-    switching the browser engine to Camoufox (stealth Firefox, see the
-    module docstring); once fixed, the real login POST returns 200 and
-    AMEX renders "Le code utilisateur ou le mot de passe est erroné.
-    Veuillez essayer de nouveau." on the page -- INVALID_CREDENTIALS_TEXT
-    above is that confirmed string. A residual "timeout" (e.g. a genuine
-    AMEX outage or a future markup change) is still reported as an
-    upstream problem, never as rejected credentials.
-    """
-    for _ in range(timeout_seconds * 4):
-        if await _dashboard_reached(page):
-            return "success"
-        if await _invalid_credentials_visible(page):
-            return "invalid"
-        if await _otp_challenge_visible(page):
-            return "verify"
-        if login_post is not None and login_post.blocked:
-            return "blocked"
-        await asyncio.sleep(0.25)
-    return "timeout"
+app.include_router(remote.router)
 
 
 def _safe_error_type(exc: BaseException) -> str:
     return type(exc).__name__
 
-
-def _mask_digits(s: str) -> str:
-    return re.sub(r"\d", "#", s or "")
-
-
-async def _log_verify_page_diagnostics(page: Page) -> None:
-    try:
-        elements = await page.query_selector_all(
-            "button, [role=button], input:not([type=hidden]), h1, h2, h3"
-        )
-        log.info("AMEX verify page diagnostic elements_present=%s", bool(elements))
-    except PlaywrightError as exc:
-        log.warning("AMEX verify page diagnostic failed error_type=%s", _safe_error_type(exc))
-
-
-def _pick_channel_index(candidates: list[str], method: str) -> int | None:
-    """Pure helper: picks the radio channel for `method` from candidate texts
-    (label text + ' ' + radio id). An e-mail channel contains '@' (masked
-    address); the SMS channel is the masked phone number, i.e. no '@'.
-    Returns the index of the first match, or None."""
-    want_email = method == "email"
-    for index, candidate in enumerate(candidates):
-        if ("@" in candidate) == want_email:
-            return index
-    return None
-
-
-_CHANNEL_RADIOS_JS = """(selector) => Array.from(document.querySelectorAll(selector)).map((el) => {
-    let label = '';
-    if (el.labels && el.labels.length) {
-        label = el.labels[0].textContent || '';
-    } else {
-        const wrapping = el.closest('label');
-        if (wrapping) label = wrapping.textContent || '';
-    }
-    return {id: el.id || '', label: label.trim()};
-})"""
-
-_CHANNEL_CLICK_JS = """([selector, index]) => {
-    const el = document.querySelectorAll(selector)[index];
-    if (!el) return false;
-    const label = (el.labels && el.labels[0]) || el.closest('label');
-    (label || el).click();
-    if (!el.checked) el.click();
-    return !!el.checked;
-}"""
-
-
-async def _click_submit_button(page: Page, timeout_ms: int) -> None:
-    """Best-effort click on the first visible submit-like button (e.g.
-    "Continuer"), skipping cancel/resend-style buttons."""
-    try:
-        buttons = page.get_by_role("button", name=OTP_SUBMIT_TEXT_PATTERN)
-        await buttons.first.wait_for(state="visible", timeout=timeout_ms)
-        count = await buttons.count()
-        for index in range(count):
-            button = buttons.nth(index)
-            text = (await button.inner_text()).strip()
-            if OTP_SUBMIT_EXCLUDE_PATTERN.search(text):
-                continue
-            await button.click()
-            return
-    except PlaywrightError:
-        pass
-
-
-async def _select_otp_method(page: Page, method: str) -> None:
-    """Selects the SMS/e-mail channel on the verify page and, if AMEX shows
-    an intermediate confirm step, clicks through it too.
-
-    Current page: radio group (`input[type=radio][id^=channel_]`) + submit
-    button. Legacy page: `button[data-testid=option-button]` options.
-
-    Raises HTTPException(502, UPSTREAM_FORMAT_CHANGED) with a diagnostic
-    dump if no expected option ever appears or none matches the method.
-    """
-    try:
-        await page.locator(
-            f"{CHANNEL_RADIO_SELECTOR}, {OPTION_BUTTON_SELECTOR}"
-        ).first.wait_for(state="attached", timeout=VERIFY_OPTION_TIMEOUT_MS)
-    except PlaywrightError:
-        await _log_verify_page_diagnostics(page)
-        raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-
-    try:
-        radios = await page.evaluate(_CHANNEL_RADIOS_JS, CHANNEL_RADIO_SELECTOR)
-    except PlaywrightError:
-        radios = []
-
-    if radios:
-        log.info(
-            "AMEX verify channel picker=radio options=%d method=%s", len(radios), method
-        )
-        index = _pick_channel_index(
-            [f"{r.get('label', '')} {r.get('id', '')}" for r in radios], method
-        )
-        if index is None:
-            await _log_verify_page_diagnostics(page)
-            raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-        try:
-            checked = await page.evaluate(
-                _CHANNEL_CLICK_JS, [CHANNEL_RADIO_SELECTOR, index]
-            )
-            if not checked:
-                await page.locator(CHANNEL_RADIO_SELECTOR).nth(index).check(force=True)
-        except PlaywrightError:
-            await _log_verify_page_diagnostics(page)
-            raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-        # The submit button ("Continuer") sends the code to the chosen channel.
-        await _click_submit_button(page, VERIFY_CONTINUE_TIMEOUT_MS)
-        return
-
-    log.info("AMEX verify channel picker=button method=%s", method)
-    needle = METHOD_HEADING_SUBSTRINGS[method]
-    options = page.locator(OPTION_BUTTON_SELECTOR)
-    try:
-        await options.first.wait_for(state="visible", timeout=VERIFY_OPTION_TIMEOUT_MS)
-    except PlaywrightError:
-        await _log_verify_page_diagnostics(page)
-        raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-
-    target = None
-    count = await options.count()
-    for index in range(count):
-        option = options.nth(index)
-        try:
-            heading_text = (
-                await option.locator(OPTION_HEADING_SELECTOR).first.inner_text()
-            ).strip().lower()
-        except PlaywrightError:
-            continue
-        if needle in heading_text:
-            target = option
-            break
-    if target is None:
-        await _log_verify_page_diagnostics(page)
-        raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-    await target.click()
-
-    # AMEX may show an intermediate confirm/continue step before sending the
-    # code; best-effort only -- its absence is not an error.
-    try:
-        continue_button = page.get_by_role(
-            "button", name=OTP_SUBMIT_TEXT_PATTERN
-        ).first
-        await continue_button.wait_for(state="visible", timeout=VERIFY_CONTINUE_TIMEOUT_MS)
-        await continue_button.click()
-    except PlaywrightError:
-        pass
-
-
-async def _find_otp_input(page: Page):
-    """Locates the OTP input on the verify page, trying selectors in order
-    of specificity, then falling back to any visible text input.
-
-    Raises HTTPException(502, UPSTREAM_FORMAT_CHANGED) with a diagnostic
-    dump if none is found.
-    """
-    for selector in OTP_INPUT_SELECTORS:
-        locator = page.locator(selector).first
-        try:
-            await locator.wait_for(state="visible", timeout=VERIFY_OTP_INPUT_TIMEOUT_MS)
-            return locator
-        except PlaywrightError:
-            continue
-
-    fallback = page.locator("input[type=text]:visible, input:not([type]):visible").first
-    try:
-        await fallback.wait_for(state="visible", timeout=2_000)
-        return fallback
-    except PlaywrightError:
-        pass
-
-    await _log_verify_page_diagnostics(page)
-    raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-
-
-def _serialize_cookies(cookies: Any, account_token: str | None = None, enrichment: dict[str, Any] | None = None) -> str:
-    state: dict[str, Any] = {"cookies": cookies}
-    if account_token:
-        state["accountToken"] = account_token
-    if enrichment:
-        state["enrichment"] = enrichment
-    return json.dumps(state, separators=(",", ":"))
-
-
-def _account_token_from_cookies(cookies: list[dict[str, Any]]) -> str | None:
-    for cookie in cookies:
-        if cookie.get("name") in ("account_token", "axp_account_token"):
-            return cookie.get("value")
-    return None
-
-
-def _account_token_from_member_payload(payload: Any) -> str | None:
-    if not isinstance(payload, dict):
-        return None
-    accounts = payload.get("accounts")
-    if not isinstance(accounts, list):
-        return None
-    for entry in accounts:
-        if isinstance(entry, dict) and entry.get("account_token"):
-            return str(entry["account_token"])
-    return None
-
-
-async def _account_token_via_member_api(page: Page) -> str | None:
-    """Last-resort account token lookup: ask AMEX's own member endpoint from
-    inside the authenticated browser context (so it reuses the page's
-    cookies/headers exactly as the SPA would)."""
-    try:
-        response = await page.request.get(f"{API_BASE_URL}{MEMBER_PATH}")
-        if response.status != 200:
-            return None
-        return _account_token_from_member_payload(await response.json())
-    except (PlaywrightError, ValueError):
-        return None
-
-
-async def _account_token(page: Page, cookies: list[dict[str, Any]]) -> str | None:
-    token = _account_token_from_cookies(cookies)
-    if token:
-        return token
-    try:
-        token = await page.evaluate(
-            "() => window.localStorage.getItem('account_token') "
-            "|| window.localStorage.getItem('axp_account_token')"
-        )
-    except PlaywrightError:
-        token = None
-    if token:
-        return token
-    return await _account_token_via_member_api(page)
-
-
-def _capture_account_token_header(page: Page) -> tuple[asyncio.Future, Any]:
-    """Registers a request listener that resolves the returned future with
-    the first `account_token` header seen on an AMEX API call -- must be
-    registered before the OTP submit click so dashboard XHRs are caught.
-    """
-    loop = asyncio.get_event_loop()
-    future: asyncio.Future = loop.create_future()
-
-    def _on_request(request: Any) -> None:
-        if future.done():
-            return
-        if "global.americanexpress.com/api/" not in request.url:
-            return
-        token = request.headers.get(ACCOUNT_TOKEN_HEADER)
-        if token:
-            future.set_result(token)
-
-    page.on("request", _on_request)
-    return future, _on_request
-
-
-class _LoginModuleWatch:
-    """Tracks the request for the client-side module that renders the login form."""
-
-    def __init__(self) -> None:
-        self.loaded = False
-        self.failed = False
-
-    @staticmethod
-    def is_module(url: str) -> bool:
-        path = url.split("?", 1)[0]
-        return LOGIN_MODULE_URL_MARKER in path and path.rsplit("/", 1)[-1].startswith(LOGIN_MODULE_FILE_PREFIX)
-
-    def on_response(self, response: Any) -> None:
-        if self.is_module(response.url):
-            # Not response.ok: a reload revalidating the cached module answers 304,
-            # which is a loaded module, not a failed one.
-            if response.status < 400:
-                self.loaded = True
-            else:
-                self.failed = True
-
-    def on_request_failed(self, request: Any) -> None:
-        # A reload aborts the previous document's pending requests: that is not
-        # a failed load of the new page.
-        if self.is_module(request.url) and "abort" not in str(request.failure or "").lower():
-            self.failed = True
-
-
-class _LoginPostWatch:
-    """Counts the 403s Akamai answers to AMEX's login request, in a row."""
-
-    def __init__(self) -> None:
-        self.responses = 0
-        self.refused_in_a_row = 0
-        self.akamai_edge = False
-
-    def on_response(self, response: Any) -> None:
-        if LOGIN_POST_PATH not in response.url.split("?", 1)[0]:
-            return
-        self.responses += 1
-        if response.status == 403:
-            self.refused_in_a_row += 1
-            server = str((response.headers or {}).get("server", "")).lower()
-            self.akamai_edge = self.akamai_edge or "akamai" in server
-        else:
-            self.refused_in_a_row = 0
-
-    @property
-    def blocked(self) -> bool:
-        return self.refused_in_a_row >= LOGIN_BLOCKED_AFTER_403S
-
-
-async def _login_form_visible(page: Page) -> bool:
-    try:
-        return (
-            await page.locator(USERID_FIELD_SELECTOR).first.is_visible()
-            and await page.locator(PASSWORD_FIELD_SELECTOR).first.is_visible()
-            and await page.locator(SUBMIT_BUTTON_SELECTOR).first.is_visible()
-        )
-    except PlaywrightError:
-        return False
-
-
-async def _open_login_form(page: Page) -> None:
-    """Opens the login page and waits for its client-rendered form (#482).
-
-    The form appears once a module from aexp-static.com has loaded. When that
-    request fails, the page is reloaded (LOGIN_FORM_ATTEMPTS in all). A form
-    still missing at the end is UPSTREAM_UNAVAILABLE (503, retryable) when the
-    module never loaded, and UPSTREAM_FORMAT_CHANGED (502) only when it loaded
-    and the expected fields are still absent.
-
-    An attempt ends early when the module request fails, otherwise after
-    LOGIN_FORM_TIMEOUT_MS. A loaded module whose form has not rendered in time
-    is reloaded too: live, the module sometimes loads and the form still takes
-    longer than the wait. Only a second miss reports a format change.
-    """
-    # The consent banner can appear after the form, and its overlay then swallows
-    # the submit click until the login times out. Playwright runs this handler
-    # before any action whenever the banner is visible, whenever it arrives.
-    await page.add_locator_handler(
-        page.locator(COOKIE_BANNER_DECLINE_SELECTOR).first,
-        lambda banner: banner.click(timeout=COOKIE_BANNER_CLICK_TIMEOUT_MS),
-    )
-    watch = _LoginModuleWatch()
-    page.on("response", watch.on_response)
-    page.on("requestfailed", watch.on_request_failed)
-    await page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=30_000)
-    attempt = 1
-    deadline = time.monotonic() + LOGIN_FORM_TIMEOUT_MS / 1000
-    while True:
-        if await _login_form_visible(page):
-            if attempt > 1:
-                log.info("AMEX login form shown after reload attempt=%d", attempt)
-            return
-        attempt_over = watch.failed or time.monotonic() >= deadline
-        if not attempt_over:
-            await asyncio.sleep(LOGIN_FORM_POLL_SECONDS)
-            continue
-        if attempt >= LOGIN_FORM_ATTEMPTS:
-            break
-        attempt += 1
-        log.info("AMEX login form missing, reloading attempt=%d module_failed=%s", attempt, watch.failed)
-        # Reset before the reload so the new document's events count; the old
-        # document's requests the reload aborts are ignored by the watch.
-        watch.loaded = watch.failed = False
-        await page.reload(wait_until="domcontentloaded", timeout=30_000)
-        deadline = time.monotonic() + LOGIN_FORM_TIMEOUT_MS / 1000
-    log.warning(
-        "AMEX login form missing attempts=%d module_loaded=%s module_failed=%s",
-        attempt, watch.loaded, watch.failed,
-    )
-    if watch.loaded and not watch.failed:
-        raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
-    raise HTTPException(status_code=503, detail="UPSTREAM_UNAVAILABLE")
-
-
-@app.post("/initiate", response_model=InitiateResponse)
-async def initiate(req: InitiateRequest) -> dict:
-    await _pending.expire()
-    process_id = str(uuid.uuid4())
-    camoufox: AsyncCamoufox | None = None
-    browser: Browser | None = None
-    context: BrowserContext | None = None
-    try:
-        # headless=False: Akamai Bot Manager blocks the login POST outright from a
-        # headless fingerprint (see the module docstring for the confirmed evidence),
-        # so this runs a real, on-screen Camoufox Firefox under the container's Xvfb
-        # display (entrypoint.sh) rather than a Chromium stealth-flag workaround.
-        camoufox = AsyncCamoufox(
-            headless=False,
-            humanize=True,
-            os="linux",
-            locale="fr-FR",
-        )
-        browser = await camoufox.__aenter__()
-        context = await browser.new_context(timezone_id="Europe/Paris")
-        page = await context.new_page()
-        enrichment: dict[str, Any] = {}
-
-        async def _record_login_response(response: Any) -> None:
-            try:
-                if "americanexpress.com" not in response.url or "json" not in response.headers.get("content-type", "").lower():
-                    return
-                payload = await response.json()
-                path = response.url.split("?", 1)[0]
-                keys = sorted(payload) if isinstance(payload, dict) else []
-                types = {key: type(payload[key]).__name__ for key in keys}
-                log.info("AMEX JSON diagnostic (path=%s; keys=%s; types=%s; shape=%s)", path, keys, types, _shape_summary(payload))
-                due_date, points = _parse_dashboard_enrichment(payload)
-                enrichment["dueDate"] = enrichment.get("dueDate") or due_date
-                enrichment["rewardPoints"] = enrichment.get("rewardPoints") if enrichment.get("rewardPoints") is not None else points
-            except Exception:
-                pass
-
-        page.on("response", lambda response: asyncio.create_task(_record_login_response(response)))
-
-        await _open_login_form(page)
-
-        user_field = page.locator(USERID_FIELD_SELECTOR).first
-        password_field = page.locator(PASSWORD_FIELD_SELECTOR).first
-        await user_field.press_sequentially(req.userId, delay=40)
-        await password_field.press_sequentially(req.password, delay=40)
-
-        user_val = await user_field.input_value()
-        pwd_val = await password_field.input_value()
-        user_ok = user_val == req.userId
-        pwd_ok = pwd_val == req.password
-        if not user_ok:
-            await user_field.fill(req.userId)
-        if not pwd_ok:
-            await password_field.fill(req.password)
-        log.info(
-            "AMEX login fields typed user_ok=%s user_len=%d/%d pwd_ok=%s pwd_len=%d/%d%s%s",
-            user_ok, len(user_val), len(req.userId),
-            pwd_ok, len(pwd_val), len(req.password),
-            " user_refilled=True" if not user_ok else "",
-            " pwd_refilled=True" if not pwd_ok else "",
-        )
-
-        # _open_login_form already required the submit button to be visible.
-        login_post = _LoginPostWatch()
-        page.on("response", login_post.on_response)
-        await page.locator(SUBMIT_BUTTON_SELECTOR).first.click()
-
-        outcome = await _wait_for_login_outcome(page, LOGIN_RESULT_TIMEOUT_SECONDS, login_post)
-
-        if outcome == "blocked":
-            # Not the password: the request never reached the credential check.
-            # Retrying from the same host feeds the bot score, so fail at once.
-            log.warning(
-                "AMEX login blocked by anti-bot login_post_403=%d akamai_edge=%s",
-                login_post.refused_in_a_row, login_post.akamai_edge,
-            )
-            raise HTTPException(status_code=503, detail="UPSTREAM_UNAVAILABLE")
-
-        if outcome == "invalid":
-            # AMEX's own bad-credentials message rendered on the login page
-            # (confirmed live -- see _wait_for_login_outcome). This is the
-            # only outcome that maps to a 401: it is an explicit rejection
-            # from AMEX, not an inference from a stalled page.
-            raise HTTPException(status_code=401, detail="INVALID_CREDENTIALS")
-
-        if outcome == "timeout":
-            # Neither the dashboard, the verify challenge, nor the known
-            # bad-credentials message appeared. This is reported as an
-            # upstream problem rather than guessed at as rejected
-            # credentials -- a genuine AMEX outage or a markup change would
-            # look identical from here.
-            try:
-                alerts = await page.query_selector_all(
-                    "[role=alert], .alert, [class*=error], [data-testid*=error]"
-                )
-                log.warning(
-                    "AMEX login outcome=timeout alerts_present=%s login_post_responses=%d",
-                    bool(alerts), login_post.responses,
-                )
-            except Exception as exc:
-                log.warning(
-                    "AMEX login timeout diagnostics failed error_type=%s",
-                    _safe_error_type(exc),
-                )
-            raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
-
-        if outcome == "verify":
-            await _select_otp_method(page, req.method)
-            await _find_otp_input(page)  # confirms the input exists before storing pending state
-
-            await _pending.put_or_raise(
-                process_id,
-                {
-                    "page": page,
-                    "context": context,
-                    "browser": browser,
-                    "camoufox": camoufox,
-                    "created_at": time.time(),
-                    "enrichment": enrichment,
-                },
-            )
-            return {
-                "processId": process_id,
-                "mfaRequired": True,
-                "mfaType": "OTP",
-                "sessionState": None,
-            }
-
-        # "success": no second factor was raised.
-        cookies = await context.cookies()
-        await _close_resources(context, browser, camoufox)
-        return {
-            "processId": None,
-            "mfaRequired": False,
-            "mfaType": None,
-            "sessionState": _serialize_cookies(cookies),
-        }
-    except HTTPException:
-        await _close_resources(context, browser, camoufox)
-        raise
-    except PlaywrightError as exc:
-        await _close_resources(context, browser, camoufox)
-        log.warning("AMEX authentication initiation failed error_type=%s", _safe_error_type(exc))
-        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from exc
-    except Exception as exc:
-        await _close_resources(context, browser, camoufox)
-        log.error("Unexpected AMEX authentication initiation failure error_type=%s", _safe_error_type(exc))
-        raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc
-
-
-# The exact copy AMEX renders when a submitted one-time code is rejected,
-# plus the broader substrings ("incorrect", "invalide", "expir...") that also
-# show up across AMEX's OTP error variants -- confirm against a live
-# rejection before relying on any single one; until then a wrong-code
-# submission that leaves the browser on the verify page past the timeout
-# still falls back to INVALID_OTP below when the OTP input is still visible.
-INVALID_OTP_TEXT = "code invalide"
-INVALID_OTP_TEXT_PATTERN = re.compile(
-    r"incorrect|invalide|expir", re.IGNORECASE
-)
-
-
-async def _invalid_otp_visible(page: Page) -> bool:
-    try:
-        alerts = await page.query_selector_all(
-            "[role=alert], .alert, [class*=error], [data-testid*=error]"
-        )
-    except PlaywrightError:
-        return False
-    for el in alerts:
-        try:
-            text = (await el.inner_text()).strip().lower()
-        except PlaywrightError:
-            continue
-        if INVALID_OTP_TEXT in text or INVALID_OTP_TEXT_PATTERN.search(text):
-            return True
-    return False
-
-
-@app.post("/complete", response_model=SessionResponse)
-async def complete(req: CompleteRequest) -> dict:
-    state = await _pending.take(req.processId)
-    if not state:
-        raise HTTPException(status_code=410, detail="AUTH_ATTEMPT_EXPIRED")
-
-    page: Page = state["page"]
-    context: BrowserContext = state["context"]
-    enrichment: dict[str, Any] = state.get("enrichment") or {}
-    keep_pending = False
-    try:
-        otp_input = await _find_otp_input(page)
-        await otp_input.fill(req.otp)
-        filled = await otp_input.input_value()
-        if len(filled) != len(req.otp):
-            await otp_input.fill("")
-            await otp_input.press_sequentially(req.otp, delay=80)
-            filled = await otp_input.input_value()
-        log.info("AMEX otp filled otp_len_ok=%s", len(filled) == len(req.otp))
-
-        # Registered before the submit click below so it catches the
-        # dashboard's own XHRs (which carry the account_token header AMEX's
-        # servicing APIs require) as soon as the SPA loads post-OTP.
-        account_token_future, _account_token_listener = _capture_account_token_header(page)
-
-        submit = None
-        candidates = page.locator("button[type=submit]")
-        for index in range(await candidates.count()):
-            candidate = candidates.nth(index)
-            try:
-                if not (await candidate.is_visible() and await candidate.is_enabled()):
-                    continue
-                text = (await candidate.inner_text()).strip()
-            except PlaywrightError:
-                continue
-            if OTP_SUBMIT_EXCLUDE_PATTERN.search(text):
-                continue
-            submit = candidate
-            break
-
-        if submit is None:
-            role_candidates = page.get_by_role("button", name=OTP_SUBMIT_TEXT_PATTERN)
-            for index in range(await role_candidates.count()):
-                candidate = role_candidates.nth(index)
-                try:
-                    if not (await candidate.is_visible() and await candidate.is_enabled()):
-                        continue
-                    text = (await candidate.inner_text()).strip()
-                except PlaywrightError:
-                    continue
-                if OTP_SUBMIT_EXCLUDE_PATTERN.search(text):
-                    continue
-                submit = candidate
-                break
-
-        if submit is not None:
-            button_text = ""
-            try:
-                button_text = (await submit.inner_text()).strip()
-            except PlaywrightError:
-                pass
-            log.info("AMEX otp submit button=%s", _mask_digits(button_text))
-            await submit.click()
-        else:
-            log.info("AMEX otp submit: no button found, pressing Enter in OTP input")
-            await otp_input.press("Enter")
-
-        deadline = time.monotonic() + OTP_RESULT_TIMEOUT_SECONDS
-        approved = False
-        trust_device_continued = False
-        while time.monotonic() < deadline:
-            if await _dashboard_reached(page):
-                approved = True
-                break
-            if not trust_device_continued:
-                try:
-                    trust_checkbox = page.locator(TRUST_DEVICE_CHECKBOX_SELECTOR)
-                    if await trust_checkbox.count() > 0 and await trust_checkbox.first.is_visible():
-                        continue_button = page.get_by_role(
-                            "button", name=TRUST_DEVICE_CONTINUE_PATTERN
-                        ).first
-                        await continue_button.click()
-                        trust_device_continued = True
-                        log.info("AMEX trusted-device step: continued")
-                        continue
-                except PlaywrightError:
-                        log.warning("AMEX trusted-device continue click failed")
-            if "two-step-verification" not in page.url and LOGIN_URL.rstrip("/") not in page.url:
-                # Left the verify flow for somewhere other than the login
-                # page (e.g. global.americanexpress.com/overview) -- treat
-                # as success rather than requiring an exact /myca//dashboard
-                # match.
-                approved = True
-                break
-            await asyncio.sleep(OTP_POLL_SECONDS)
-
-        if not approved:
-            alert_present = False
-            try:
-                alerts = await page.query_selector_all(
-                    "[role=alert], .alert, [class*=error], [data-testid*=error]"
-                )
-                alert_present = bool(alerts)
-            except PlaywrightError:
-                pass
-            log.warning(
-                "AMEX otp not approved url=%s title=%s alerts_present=%s",
-                _mask_digits(page.url.split("?")[0]),
-                _mask_digits(await page.title()),
-                alert_present,
-            )
-            await _log_verify_page_diagnostics(page)
-
-            if await _invalid_otp_visible(page):
-                # Wrong code, not an expired attempt -- keep the pending
-                # browser alive so the user can retry without logging in
-                # again.
-                keep_pending = True
-                raise HTTPException(status_code=401, detail="INVALID_OTP")
-
-            try:
-                otp_input_still_visible = await otp_input.is_visible()
-            except PlaywrightError:
-                otp_input_still_visible = False
-            if "two-step-verification" in page.url and otp_input_still_visible:
-                # Still on the verify page with the code field present:
-                # AMEX didn't confirm the code but also didn't kick us back
-                # to login -- most likely a wrong code with unrecognized
-                # error copy. Keep the pending state so the user can retry
-                # without a new SMS, same as the confirmed INVALID_OTP path.
-                keep_pending = True
-                raise HTTPException(status_code=401, detail="INVALID_OTP")
-
-            raise HTTPException(status_code=401, detail="AUTH_ATTEMPT_EXPIRED")
-
-        account_token: str | None = None
-        try:
-            account_token = await asyncio.wait_for(
-                account_token_future, timeout=ACCOUNT_TOKEN_CAPTURE_TIMEOUT_SECONDS
-            )
-            token_source = "xhr"
-        except asyncio.TimeoutError:
-            token_source = None
-        page.remove_listener("request", _account_token_listener)
-
-        if not account_token:
-            account_token = await _account_token(page, await context.cookies())
-            token_source = "helper" if account_token else None
-
-        log.info("AMEX account token capture token_found=%s source=%s", bool(account_token), token_source)
-
-        try:
-            async with page.expect_response(
-                lambda response: "ReadLoyaltyTransactions" in response.url
-                and '"periodIndex":0' in (response.request.post_data or "").replace(" ", ""),
-                timeout=20_000,
-            ) as loyalty_response_info:
-                await page.goto(
-                    "https://global.americanexpress.com/rewards/summary",
-                    wait_until="domcontentloaded",
-                    timeout=20_000,
-                )
-            loyalty_response = await loyalty_response_info.value
-            loyalty_payload = await loyalty_response.json()
-            earned_points = _parse_loyalty_earned(loyalty_payload)
-            if earned_points is not None:
-                enrichment["rewardPoints"] = earned_points
-        except Exception:
-            log.info("AMEX loyalty summary capture unavailable")
-
-        cookies = await context.cookies()
-        return {"sessionState": _serialize_cookies(cookies, account_token, enrichment)}
-
-    except HTTPException:
-        raise
-    except PlaywrightError as exc:
-        log.warning("AMEX authentication completion failed error_type=%s", _safe_error_type(exc))
-        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from exc
-    except Exception as exc:
-        log.error("Unexpected AMEX authentication completion failure error_type=%s", _safe_error_type(exc))
-        raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc
-    finally:
-        if keep_pending:
-            state["created_at"] = time.time()
-            await _pending.repark(req.processId, state)
-        else:
-            await _dispose_pending_state(state)
 
 
 # ─── Accounts ───────────────────────────────────────────────────────────────
@@ -1128,31 +130,6 @@ def _restore_cookies(raw: str) -> tuple[list[dict[str, Any]], str | None, dict[s
     return cookies, account_token, enrichment if isinstance(enrichment, dict) else {}
 
 
-def _new_client(cookies: list[dict[str, Any]], account_token: str | None = None) -> httpx.AsyncClient:
-    headers = {
-        "Accept": "application/json",
-        "Accept-Language": "fr-FR,fr;q=0.9",
-        "User-Agent": FIREFOX_USER_AGENT,
-        "Origin": API_BASE_URL,
-        "Referer": f"{API_BASE_URL}/",
-    }
-    if account_token:
-        headers[ACCOUNT_TOKEN_HEADER] = account_token
-    client = httpx.AsyncClient(
-        base_url=API_BASE_URL,
-        timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS),
-        headers=headers,
-    )
-    for cookie in cookies:
-        client.cookies.set(
-            cookie["name"],
-            str(cookie.get("value", "")),
-            domain=str(cookie.get("domain") or "").lstrip("."),
-            path=str(cookie.get("path") or "/"),
-        )
-    return client
-
-
 def _decimal(value: Any, field: str) -> Decimal:
     try:
         return Decimal(str(value))
@@ -1162,6 +139,10 @@ def _decimal(value: Any, field: str) -> Decimal:
 
 class AmexFormatError(Exception):
     """The provider handed back JSON that no longer matches the shapes below."""
+
+
+def _mask_digits(s: str) -> str:
+    return re.sub(r"\d", "#", s or "")
 
 
 def _masked_error_diagnostics(response: httpx.Response) -> str:
@@ -1197,7 +178,7 @@ async def _get_json(client: httpx.AsyncClient, path: str) -> Any:
             _masked_error_diagnostics(response),
         )
         if response.status_code == 429 or response.status_code >= 500:
-            raise HTTPException(status_code=503, detail="UPSTREAM_UNAVAILABLE")
+            raise upstream_unavailable(response.status_code, has_retry_after="retry-after" in response.headers, status_code=503)
         raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
     try:
         return response.json()
@@ -1581,9 +562,12 @@ def _parse_scheduled_due_date(payload: Any, account_token: str | None = None) ->
     return None
 
 
-async def _collect_accounts(client: httpx.AsyncClient, account_token: str | None = None, enrichment: dict[str, Any] | None = None, history: bool = False) -> list[AccountPayload]:
+async def _collect_accounts(client: httpx.AsyncClient, account_token: str | None = None, enrichment: dict[str, Any] | None = None, history: bool = False,
+                            on_balance: Callable[[], None] | None = None) -> list[AccountPayload]:
     balance_json = await _get_json(client, BALANCES_PATH)
     account = _parse_balance(balance_json, account_token)
+    if on_balance:
+        on_balance()
     enrichment = enrichment or {}
     account["dueDate"] = account.get("dueDate") or enrichment.get("dueDate")
     account["rewardPoints"] = account.get("rewardPoints") if account.get("rewardPoints") is not None else enrichment.get("rewardPoints")
@@ -1635,10 +619,37 @@ async def _collect_accounts(client: httpx.AsyncClient, account_token: str | None
     return [AccountPayload.model_validate(account)]
 
 
-@app.post("/accounts", response_model=list[AccountPayload])
-async def accounts(req: AccountsRequest) -> list[AccountPayload]:
+class RenewedAccounts(BaseModel):
+    accounts: list[AccountPayload]
+    sessionState: str
+
+
+@app.post("/accounts", response_model=list[AccountPayload] | RenewedAccounts | RenewalOnly)
+async def accounts(req: AccountsRequest) -> list[AccountPayload] | RenewedAccounts | RenewalOnly:
     cookies, account_token, enrichment = _restore_cookies(req.sessionState)
     client = _new_client(cookies, account_token)
+    confirmed = None
+
+    def on_balance() -> None:
+        nonlocal confirmed
+        # The balance confirms the session. A later optional payment or
+        # transaction request may set an anonymous cookie even on failure.
+        current = {(c.name, c.domain.lstrip("."), c.path): c.value for c in client.cookies.jar
+                   if c.value and c.value.strip() and not c.is_expired()}
+        state = json.loads(req.sessionState)
+        for cookie in state["cookies"]:
+            domain = (cookie.get("domain") or "").lstrip(".")
+            if domain != "americanexpress.com" and not domain.endswith(".americanexpress.com"):
+                continue
+            key = (cookie["name"], domain, cookie.get("path") or "/")
+            if key not in current:
+                return
+            cookie["value"] = current[key]
+        if state["cookies"] != cookies:
+            replacement = json.dumps(state, separators=(",", ":"))
+            if len(replacement) <= 2_000_000:
+                confirmed = replacement
+
     try:
         if not account_token:
             # Older sessionState predating token capture in /complete, or a
@@ -1650,20 +661,21 @@ async def accounts(req: AccountsRequest) -> list[AccountPayload]:
             log.info("AMEX account token discovered via member API token_found=%s", bool(account_token))
             if account_token:
                 client.headers[ACCOUNT_TOKEN_HEADER] = account_token
-        return await _collect_accounts(client, account_token, enrichment, req.history)
-    except AmexFormatError as exc:
-        log.warning("AMEX accounts payload rejected: %s", exc)
-        raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED") from exc
-    except ValidationError as exc:
-        log.warning("AMEX accounts payload failed validation: %s", exc.error_count())
-        raise HTTPException(status_code=502, detail="INVALID_DATA") from exc
-    except HTTPException:
-        raise
+        data = await _collect_accounts(client, account_token, enrichment, req.history, on_balance)
+        if confirmed:
+            return RenewedAccounts(accounts=data, sessionState=confirmed)
+        return data
+    except AmexFormatError:
+        return renewal_or_raise(confirmed, HTTPException(502, "UPSTREAM_FORMAT_CHANGED"))
+    except ValidationError:
+        return renewal_or_raise(confirmed, HTTPException(502, "INVALID_DATA"))
+    except HTTPException as exc:
+        return renewal_or_raise(confirmed, exc)
     except httpx.HTTPError as exc:
         log.warning("AMEX accounts fetch failed error_type=%s", _safe_error_type(exc))
-        raise HTTPException(status_code=503, detail="UPSTREAM_UNAVAILABLE") from exc
+        return renewal_or_raise(confirmed, upstream_unavailable(exc, status_code=503))
     except Exception as exc:
         log.error("Unexpected AMEX accounts failure error_type=%s", _safe_error_type(exc))
-        raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc
+        return renewal_or_raise(confirmed, HTTPException(500, "INTERNAL_ERROR"))
     finally:
         await client.aclose()

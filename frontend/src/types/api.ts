@@ -8,7 +8,7 @@ export interface PreciousMetalProduct {
 export type AccountType =
   | 'LEP' | 'LIVRET_A' | 'LDDS' | 'LIVRET_JEUNE' | 'PEL' | 'CEL'
   | 'PEA' | 'COMPTE_TITRES' | 'CRYPTO' | 'CHECKING' | 'SAVINGS'
-  | 'REAL_ESTATE' | 'SCPI' | 'LOAN' | 'CREDIT_CARD' | 'PEER_LOAN' | 'EMPLOYEE_SAVINGS' | 'ASSURANCE_VIE' | 'PER'
+  | 'REAL_ESTATE' | 'SCPI' | 'LOAN' | 'CREDIT_CARD' | 'PEER_LOAN' | 'CROWDFUNDING' | 'EMPLOYEE_SAVINGS' | 'ASSURANCE_VIE' | 'PER'
   | 'PRECIOUS_METALS' | 'BROKERAGE' | 'OTHER'
 
 export type PropertyKind = 'HOUSE' | 'APARTMENT' | 'BUILDING' | 'LAND' | 'PARKING' | 'COMMERCIAL'
@@ -487,6 +487,18 @@ export interface DebtInfo {
 /** How a bank card is debited; set by the Caisse d'Epargne sync on cards only. */
 export type CardNature = 'IMMEDIATE_DEBIT' | 'DEFERRED_DEBIT' | 'CREDIT'
 
+export interface DeletedAccount {
+  id: number
+  name: string
+  type: AccountType
+  provider?: string | null
+  institutionName?: string | null
+  currency: string
+  currentBalance: number
+  isManual: boolean
+  deletedAt: string
+}
+
 export interface Account {
   id: number
   name: string
@@ -535,6 +547,8 @@ export interface Account {
   listPosition: number | null
   /** Collapsed in the account list only; still counted in every total, budget and chart. */
   listCollapsed: boolean
+  /** Pinned to the viewer's dashboard as a favourite. Display-only; absent when not pinned. */
+  dashboardPinned?: boolean
   /** Set only when the member owns less than all of it — the co-ownership badge signal. */
   sharePercent?: number | null
   /** Whether the viewer administers the account. Holding a share does not grant write access. */
@@ -547,6 +561,10 @@ export interface Account {
   investedEur?: number | null
   /** Insurer-reported contract figures (a synced assurance-vie); null when the provider reports none. */
   contract?: LifeContract | null
+  /** True for a synced BPCE insurer contract (Caisse d'Epargne or Banque Populaire PER / assurance-vie). */
+  isInsurerContract?: boolean
+  /** True when the member can switch this synced Enable Banking cash-ledger account to manual (#560). */
+  canTakeOver?: boolean
 }
 
 /**
@@ -987,6 +1005,14 @@ export interface Projection {
   /** Investable only: no property, no loans, no alternative assets. */
   baseValueEur: number
   monthlyInflowEur: number
+  /** Observed monthly net external inflow into investments (member-weighted, rounded to 10 €), omitted when none. */
+  detectedMonthlyInflowEur?: number | null
+  /** Unweighted monthly amount (rounded to 10 €) for the suggested account, used to prefill a recurring goal without double-weighting ownership shares. */
+  detectedInflowPrefillAmountEur?: number | null
+  /** Number of active months with positive net inflow in the 6-month rolling window. */
+  detectedInflowActiveMonths?: number | null
+  /** Primary owned investment account id to prefill when creating a recurring plan from the suggestion. */
+  detectedInflowAccountId?: number | null
   years: number
   scenarios: ProjectionScenario[]
   /** Where the mix is heading — the question the pyramid asks and a total could never answer. */
@@ -1054,6 +1080,8 @@ export interface DashboardLiability {
   paymentDueAmountEur?: number | null
   /** Credit cards only, `yyyy-MM-dd`. */
   paymentDueDate?: string | null
+  /** Credit cards only: a past due date reads as the last statement on deferred-debit cards. */
+  cardNature?: CardNature | null
 }
 
 export interface DashboardDistributionItem {
@@ -1092,6 +1120,8 @@ export interface Institution {
 
 export interface HoldingResponse {
   ticker: string
+  /** The line's ISIN on a non-crypto account: its price history is recorded under it (#702). */
+  isin?: string | null
   name: string | null
   // The image to show beside the ticker, or null when the asset has no known logo. A crypto
   // mark is a CoinGecko URL; a share or fund mark is Picsou's own /api/instrument-logos
@@ -1152,14 +1182,12 @@ export interface SecurityInsight {
  * there is no codegen between them, so adding an exchange means editing both sides in the same
  * change. The credential flags and region codes mirror the adapter's requirements.
  * `CryptoExchangeSyncService` returns 400 for missing or unexpected credentials.
- *
- * KRAKEN is listed but has no backend adapter yet: picking it returns 422 "This exchange isn't
- * supported yet."
  */
 export const SUPPORTED_EXCHANGES = [
   { type: 'BINANCE', requiresApiSecret: true, requiresApiPassphrase: false, regions: [] as readonly string[] },
   { type: 'KRAKEN', requiresApiSecret: true, requiresApiPassphrase: false, regions: [] as readonly string[] },
   { type: 'MERIA', requiresApiSecret: false, requiresApiPassphrase: false, regions: [] as readonly string[] },
+  { type: 'OKX', requiresApiSecret: true, requiresApiPassphrase: true, regions: ['GLOBAL', 'EEA', 'US'] as readonly string[] },
 ] as const
 
 export type ExchangeType = (typeof SUPPORTED_EXCHANGES)[number]['type']
@@ -1305,39 +1333,55 @@ export interface WiseConnectionStatus {
   maskedToken: string | null
 }
 
+export interface YomoniConnectionStatus {
+  connected: boolean
+  status: 'CONNECTED' | 'ERROR' | 'REAUTH_REQUIRED' | null
+  lastSyncedAt: string | null
+}
+
+export interface YomoniSyncResponse {
+  contracts: number
+}
+
+interface SidecarSyncTimes {
+  /** End of the latest attempt, including failures. Cleared when the next job is queued. */
+  lastSyncCompletedAt: string | null
+  /** Last committed import on this session. Omitted on older servers or before the first success. */
+  lastSuccessfulSyncAt?: string | null
+}
+
 /**
  * Session status every browser-sidecar provider answers with: a failed sync
  * carries one of the provider's error codes, any other state carries none.
  * `Extra` adds the fields only some providers report.
  */
-export type SidecarSessionStatusOf<ErrorCode extends string, Extra extends object = object> = Extra &
+export type SidecarSessionStatusOf<ErrorCode extends string, Extra extends object = object> = Extra & SidecarSyncTimes &
   (
     | {
         isActive: boolean
         lastSyncStartedAt: string | null
-        lastSyncCompletedAt: string | null
         syncStatus: 'FAILED'
         lastSyncError: ErrorCode
       }
     | {
         isActive: boolean
         lastSyncStartedAt: string | null
-        lastSyncCompletedAt: string | null
         syncStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'SUCCESS'
         lastSyncError: null
       }
   )
 
 /** What the shared panel and the status poll read from any provider's session status. */
-export interface SidecarSessionStatus {
+export interface SidecarSessionStatus extends SidecarSyncTimes {
   isActive: boolean
   syncStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'SUCCESS' | 'FAILED'
-  lastSyncCompletedAt: string | null
   lastSyncError: string | null
   /** Set by providers that can log in again from stored credentials. */
   canReconnect?: boolean
   /** Set by providers whose login form offers to remember the credentials (CORUM). Never the credentials. */
   credentialsRemembered?: boolean
+  /** Present and true on Picsou Desktop where native OS WebView login is available. */
+  webviewLoginSupported?: boolean
 }
 
 /** `auth/initiate` answer of a sidecar provider; `MfaType` narrows the kinds of second factor it can ask for. */
@@ -1356,9 +1400,36 @@ export interface RevolutSessionStatus {
   connected: boolean
   remembered: boolean
   lastSyncedAt: string | null
+  /** Present and true on Picsou Desktop where native OS WebView login is available. */
+  webviewLoginSupported?: boolean
 }
 
-export type BoursoSessionStatus = SidecarSessionStatusOf<BoursoErrorCode>
+export interface RevolutWebviewStartResponse {
+  processId: string
+  status: 'WAITING_LOGIN'
+}
+
+export interface RevolutWebviewStatusResponse {
+  status: 'WAITING_LOGIN' | 'FETCHING' | 'SYNCING' | 'DONE' | 'CANCELLED' | 'FAILED'
+  errorCode?: string
+  session?: RevolutSessionStatus
+}
+
+export interface RevolutWebviewCancelResponse {
+  cancelled: boolean
+}
+
+/** An account the last BoursoBank sync listed but did not import or refresh (#632). */
+export interface BoursoSkippedAccount {
+  kind: 'PER_UNREADABLE' | 'THIRD_PARTY'
+  reason: string
+  /** The member's own account a skipped PER keeps stale; `null` when it is not in Picsou. */
+  accountName: string | null
+  lastSyncedAt: string | null
+}
+
+/** `skipped` comes with `GET /bourso/status` only. */
+export type BoursoSessionStatus = SidecarSessionStatusOf<BoursoErrorCode, { skipped?: BoursoSkippedAccount[] }>
 
 /**
  * No `INVALID_OTP`: BoursoBank's app validation is the only second factor the
@@ -1410,11 +1481,10 @@ export type CaisseEpargneErrorCode =
   | 'INTERNAL_ERROR'
 
 /** Mirrors `CaisseEpargneSyncService.SessionStatusResponse`. */
-export interface CaisseEpargneSessionStatus {
+export interface CaisseEpargneSessionStatus extends SidecarSyncTimes {
   isActive: boolean
   syncStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'SUCCESS' | 'FAILED'
   lastSyncStartedAt: string | null
-  lastSyncCompletedAt: string | null
   lastSyncError: CaisseEpargneErrorCode | null
   unsupported: CaisseEpargneUnsupportedContract[]
   unsupportedCount: number
@@ -1504,11 +1574,10 @@ export interface LbpUnsupportedProduct {
 }
 
 /** Mirrors `LbpSyncService.SessionStatusResponse`. */
-export interface LbpSessionStatus {
+export interface LbpSessionStatus extends SidecarSyncTimes {
   isActive: boolean
   syncStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'SUCCESS' | 'FAILED'
   lastSyncStartedAt: string | null
-  lastSyncCompletedAt: string | null
   lastSyncError: LbpErrorCode | null
   unsupported: LbpUnsupportedProduct[]
   unsupportedCount: number
@@ -1575,14 +1644,30 @@ export interface BnpUnsupportedProduct {
 }
 
 /** Mirrors `BnpSyncService.SessionStatusResponse`. */
-export interface BnpSessionStatus {
+export interface BnpSessionStatus extends SidecarSyncTimes {
   isActive: boolean
   syncStatus: 'IDLE' | 'QUEUED' | 'RUNNING' | 'SUCCESS' | 'FAILED'
   lastSyncStartedAt: string | null
-  lastSyncCompletedAt: string | null
   lastSyncError: BnpErrorCode | null
   unsupported: BnpUnsupportedProduct[]
   unsupportedCount: number
+  /** Present and true on Picsou Desktop where native OS WebView login is available. */
+  webviewLoginSupported?: boolean
+}
+
+export interface BnpWebviewStartResponse {
+  processId: string
+  status: 'WAITING_LOGIN'
+}
+
+export interface BnpWebviewStatusResponse {
+  status: 'WAITING_LOGIN' | 'FETCHING' | 'SYNCING' | 'DONE' | 'CANCELLED' | 'FAILED'
+  errorCode?: BnpErrorCode
+  session?: BnpSessionStatus
+}
+
+export interface BnpWebviewCancelResponse {
+  cancelled: boolean
 }
 
 /**
@@ -1700,6 +1785,21 @@ export type NatixisErrorCode =
 /** Natixis always asks for a code, typed from an SMS, a voice call or an e-mail. */
 export type NatixisAuthInitResponse = SidecarAuthInitResponse<'SMS' | 'VOICE' | 'EMAIL'>
 
+/** La Première Brique: one sign-in call, no second factor; the answer is the session status. */
+export type PremiereBriqueSessionStatus = SidecarSessionStatusOf<PremiereBriqueErrorCode>
+
+export type PremiereBriqueErrorCode =
+  | 'INVALID_CREDENTIALS'
+  | 'SESSION_EXPIRED'
+  | 'CAPTCHA_BLOCKED'
+  | 'RATE_LIMITED'
+  | 'INVALID_SESSION_STATE'
+  | 'PORTFOLIO_INCOMPLETE'
+  | 'UPSTREAM_FORMAT_CHANGED'
+  | 'UPSTREAM_UNAVAILABLE'
+  | 'INVALID_DATA'
+  | 'INTERNAL_ERROR'
+
 export type CmesSessionStatus = SidecarSessionStatusOf<CmesErrorCode>
 
 export type CmesErrorCode =
@@ -1745,6 +1845,9 @@ export type CicErrorCode =
 /** `mfaType` is `APP_PUSH` for a mobile confirmation, `SMS` for a code to type. */
 export type CicAuthInitResponse = SidecarAuthInitResponse<'APP_PUSH' | 'SMS'>
 
+/** The site a login of the CIC connector is for: both banks run the same platform. */
+export type CicBank = 'CIC' | 'CREDIT_MUTUEL'
+
 /** `mfaType` is `APP_PUSH` when the user must approve in the Mon Épargne app, `SMS` otherwise. */
 export type AmundiAuthInitResponse = SidecarAuthInitResponse<'APP_PUSH' | 'SMS'>
 
@@ -1762,10 +1865,22 @@ export type AmexErrorCode =
   | 'INVALID_DATA'
   | 'INTERNAL_ERROR'
 
-export type AmexOtpMethod = 'sms' | 'email'
+export interface AmexWebviewStartResponse {
+  processId: string
+  status: 'WAITING_LOGIN'
+  /** True when the login runs in a remote browser to show in the panel (Docker), absent on Desktop. */
+  remoteView?: boolean
+}
 
-/** `mfaType` is always `OTP` when a one-time code was sent (SMS or e-mail). */
-export type AmexAuthInitResponse = SidecarAuthInitResponse
+export interface AmexWebviewStatusResponse {
+  status: 'WAITING_LOGIN' | 'FETCHING' | 'SYNCING' | 'DONE' | 'CANCELLED' | 'FAILED'
+  errorCode?: AmexErrorCode
+  session?: AmexSessionStatus
+}
+
+export interface AmexWebviewCancelResponse {
+  cancelled: boolean
+}
 
 export type SofidyErrorCode =
   | 'INVALID_CREDENTIALS'
@@ -1962,7 +2077,10 @@ export interface Transaction {
   accountName?: string | null
   /** Per-trade broker fees folded into the PMP cost basis (null when none recorded). */
   fees: number | null
-  /** True for CORUM Life contract operations: shown on the account, excluded from the budget. */
+  /**
+   * Shown on its account only, excluded from the budget: a CORUM Life contract operation, an
+   * investment wrapper's internal move, or an immediate-debit card's purchase (#667).
+   */
   budgetNeutral: boolean
   /** The peer loan this row belongs to, if any: hides the link actions, links to the loan. */
   peerLoanLink?: PeerLoanLink | null
@@ -2125,8 +2243,11 @@ export type AiCategorizationMode = 'SUGGEST' | 'AUTO_HIGH_CONFIDENCE' | 'AUTO_AL
 export interface BudgetSettings {
   cycleStartDay: number
   logoFetchEnabled: boolean
-  /** Master opt-in for the optional AI categorizer (OFF by default). */
-  aiCategorizationEnabled: boolean
+  /**
+   * An AI provider is configured, so "categorize with AI" is offered. There is no switch: the job
+   * runs only when the member asks for it.
+   */
+  aiAvailable: boolean
   /** How an AI suggestion is applied: suggest-only / auto on high confidence / auto-all. */
   aiMode: AiCategorizationMode
   /** Sensitivity gate (0–100) for AUTO_HIGH_CONFIDENCE. */
@@ -2138,7 +2259,6 @@ export interface BudgetSettings {
 export interface BudgetSettingsRequest {
   cycleStartDay: number
   logoFetchEnabled: boolean
-  aiCategorizationEnabled: boolean
   aiMode: AiCategorizationMode
   aiConfidenceThreshold: number
 }
@@ -2457,7 +2577,13 @@ export interface ColumnMappingDto {
   fees: number | null
   currency: number | null
   amount: number | null
+  description: number | null
+  debit: number | null
+  credit: number | null
 }
+
+/** Picked by the account type: trades on an investment account, cash lines everywhere else. */
+export type TransactionImportMode = 'TRADES' | 'CASH'
 
 export interface TransactionImportPreviewResponse {
   fileToken: string
@@ -2467,6 +2593,7 @@ export interface TransactionImportPreviewResponse {
   hasHeaderRow: boolean
   dialect: CsvDialectDto
   suggestedMapping: ColumnMappingDto
+  mode: TransactionImportMode
 }
 
 export interface TransactionImportRequest {
@@ -2476,6 +2603,7 @@ export interface TransactionImportRequest {
   hasHeaderRow: boolean
   feesIncludedInAmount: boolean
   sideValueMap?: Record<string, string>
+  invertSign: boolean
 }
 
 export interface ImportRowError {
@@ -2487,6 +2615,8 @@ export interface TransactionImportResultResponse {
   imported: number
   skipped: number
   errors: ImportRowError[]
+  /** Cash lines the account already held, left out: not errors, not in `skipped`. */
+  duplicates: number
 }
 
 // --- Realized P&L (closed positions) ---
@@ -2614,6 +2744,25 @@ export interface EssentialExpenseEstimate {
  */
 export type DiversificationBasis = 'EXPOSURE' | 'MIXED'
 
+export type UnclassifiedReason =
+  | 'NO_PROFILE'
+  | 'LOOKUP_FAILED'
+  | 'NO_DATA'
+  | 'INCOMPLETE_COMPOSITION'
+
+/** One position's unclassified contribution on a single diversification axis. */
+export interface AxisUnclassifiedItem {
+  ticker: string
+  isin?: string | null
+  name: string | null
+  accountId?: number | null
+  accountName?: string | null
+  totalValueEur: number
+  unclassifiedValueEur: number
+  unclassifiedPercent: number
+  reason: UnclassifiedReason
+}
+
 export interface DiversificationBreakdown {
   score: number
   effectiveCount: number
@@ -2625,8 +2774,10 @@ export interface DiversificationBreakdown {
    * its sectors. The top-level coveragePercent reports the more generous of the two.
    */
   classifiedValueEur: number
+  unclassifiedValueEur?: number
   coveragePercent: number
   slices: DiversificationSlice[]
+  unclassified?: AxisUnclassifiedItem[]
 }
 
 /**
@@ -2663,9 +2814,11 @@ export interface DiversificationSecurity {
 /** A holding a breakdown could not fully place, with what the editor needs to fix it. */
 export interface UnclassifiedLine {
   ticker: string
+  isin?: string | null
   name: string | null
-  /** An account holding it — the write is account-scoped because ownership authorises it. */
-  accountId: number | null
+  /** An owned account holding it — the write is account-scoped because ownership authorises it. */
+  accountId?: number | null
+  accountName?: string | null
   valueEur: number
   sectorMissing: boolean
   countryMissing: boolean
@@ -2688,6 +2841,14 @@ export interface HoldingClassificationRequest {
   wealthTier: WealthTier | null
   sectorKey: string | null
   countryKey: string | null
+}
+
+/** The price a line follows when it has none of its own (#1034); no target: its own price. */
+export interface PriceAliasResponse {
+  ticker: string
+  target?: string | null
+  /** Whether the caller may change it: the account's owner. */
+  editable: boolean
 }
 
 export interface HoldingClassificationResponse {

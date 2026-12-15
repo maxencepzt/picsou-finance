@@ -1,6 +1,6 @@
 # Feature: Recurring investment plans and the wealth projection
 
-> Last updated: 2026-11-07
+> Last updated: 2026-11-27
 
 ## Context
 
@@ -96,7 +96,8 @@ Two defences worth keeping:
 **A rate per tier, and a rate per plan.** Cash compounds at 2 %, equity and crypto at 7.5 %,
 property and alternatives at **zero** — a statement rather than an omission, since Picsou does not
 forecast house prices. A plan is credited to the tier of the account it funds, at its own
-`expected_return` when one was given.
+`expected_return` when one was given; a plan into an account with a
+[tracked fund](./tracked-fund.md) is credited to that fund's tier.
 
 That last point reverses an earlier decision, and the reason is worth keeping. The four scenarios
 used to be absolute rates — 2 / 5 / 7.5 / 10 % applied to everything, cash included — and the
@@ -152,7 +153,7 @@ that cannot render them distinctly anyway.
 **A rate of your own.** A "Custom rate" field above the wealth chart (0 to 100 %, a comma or a
 dot) adds a fifth line, drawn in ink, with its own legend toggle, line-end label and tooltip row.
 It is computed in the browser by `projectCustomRate` (`pages/analysis/custom-projection.ts`):
-the same monthly compounding as `ProjectionService`, on the backend's yearly `contributedEur`
+the same monthly compounding as the backend projection (`backend-rs/src/accounts/analysis/projection.rs`), on its yearly `contributedEur`
 schedule, so plan dates and joint-account shares match the four scenarios. Nothing is sent to
 the backend.
 
@@ -161,7 +162,8 @@ the backend.
 The four scenario curves compound at a steady rate: none of them ever has a bad year, and none
 says how likely it is. The card's **Risk** tab (`RiskOutlook.tsx`, `GET
 /api/analysis/projection/risk?years=`) draws the same base and the same plans over 4 000 random
-futures, month by month (`MonteCarloSimulator`, called from `ProjectionService.riskOutlook`).
+futures, month by month. The endpoint is fork-only: the Java backend ran the simulation, and its
+Rust port is pending, so the tab shows its retry state until it lands.
 
 - **Model.** Equities and crypto take a log-normal monthly return whose expected value is the
   tier's rate (or the plan's stated rate), with a long-run volatility of 16 % and 60 %
@@ -187,6 +189,79 @@ futures, month by month (`MonteCarloSimulator`, called from `ProjectionService.r
   previous horizon on screen while a new one loads (`keepPreviousData`), and a failed simulation
   shows a retry. Demo mode answers with the closed-form
   log-normal fan around the demo's reference curve (`mockProjectionRisk`).
+
+### Source explanation and detected monthly inflow suggestion
+
+`ProjectionResponse.monthlyInflowEur` sums only confirmed `RECURRING_INVESTMENT` goals. A member
+who invests every month without having created one saw `0,00 €` with no clue where the number came
+from. Two additions address this **without ever auto-injecting a detected amount into the
+projection**:
+
+1. **Source line**: only at `0 €`, a discreet `text-sm` note under *Versements mensuels* says the
+   figure comes from *Monthly investment* (*Investissement mensuel*) goals and offers an inline link
+   (`/goals?create=recurring`) that opens the goal creation modal pre-selected to
+   `RECURRING_INVESTMENT`. Once a goal feeds the figure, the note is hidden.
+2. **Detected monthly inflow** (`backend-rs/src/accounts/analysis/inflow.rs`): computed server-side
+   with the injected `Clock` (never `Utc::now()`) and exposed as optional, `skip_serializing_none`
+   fields on `ProjectionResponse` (`detectedMonthlyInflowEur`, `detectedInflowPrefillAmountEur`,
+   `detectedInflowActiveMonths`, `detectedInflowAccountId`):
+   - **Investment perimeter**: visible, non-pocket accounts whose resolved `WealthTier` is `EQUITY`
+     or `CRYPTO` (PEA, CTO, brokerage, assurance vie, PER, employee savings, crypto, or
+     tracked-fund accounts resolved to those tiers), plus dedicated broker cash accounts. A
+     `CHECKING` account qualifies as broker cash only when:
+     1. its provider also holds at least one of the member's investment accounts;
+     2. it actually feeds a same-provider investment account within the 6-month window (either via
+        a paired transfer into that investment account or via `TRADING`/`BUY` debits); and
+     3. it does not receive salary credits — defined strictly as an unpaired credit categorised
+        under the `salaire` slug or carrying an explicit payroll label (`salaire`, `salary`,
+        `payroll`, `paie`, `employeur`, `rémunération`, `gehalt`, `nómina`). A credit paired (±3
+        days, same currency, exact opposite amount, 1-to-1) with a debit on another readable
+        account of the member never counts as salary. Other income categories such as
+        `remboursements` or `autres-revenus` (e.g. broker card cashback) do not disqualify the
+        broker cash account.
+   - **Exclusions**: budget-neutral rows, peer-loan cash legs
+     (`peer_loan_repayment.cash_transaction_id` and `peer_loan_terms.lending_transaction_id`),
+     trade executions (`BUY`/`SELL`/`FEE`, rows with a ticker, Trade Republic `TRADING` legs),
+     dividends, interest (including French, English, German, and Spanish *intereses*), coupons,
+     capital gains (via `tx_type`, provider `type`/`category`, `Income` categories including
+     `revenus-capital`, `remboursements`, `autres-revenus`, and `salaire`, plus accent-folded
+     yield label heuristics), and paired internal transfers (±3 days, same currency, exact
+     opposite amount, consumed 1-to-1 so one debit never cancels two credits) between any two
+     accounts inside the perimeter or from a `SAFETY_NET` savings passbook into the perimeter.
+     Debit-card expenses on a broker cash account are intentionally **not** excluded so they reduce
+     that month's net inflow. Transfers from a regular checking account (or an external bank) into
+     the perimeter count once, even when followed by internal broker cash → PEA moves or ETF
+     purchases.
+   - **Foreign currencies**: each distinct non-EUR currency is converted through
+     `PriceRead::fx_rate_eur`. Any month containing a perimeter transaction whose FX rate is
+     unavailable is excluded rather than adding an unconverted native amount as EUR.
+   - **Window, regularity and median**: scans the last 6 rolling calendar months, **including the
+     current in-progress month**. The current month never penalises regularity or pulls the net
+     check negative: regularity requires strictly positive net inflow in at least 2 of 3 recent
+     months — `[current, M-1, M-2]` when the current month has strictly positive net inflow, or
+     `[M-1, M-2, M-3]` otherwise — and a strictly positive net total over complete months plus
+     `max(current, 0)`. Takes the **median** of strictly positive monthly net inflows in the
+     6-month window (robust against empty months and outlier spikes), rounds to the nearest 10 €
+     (`HALF_UP`), and reports `detectedInflowActiveMonths` (2 to 6). Any non-positive result omits
+     the fields.
+   - **Suggested account & unweighted prefill amount**: ranks visible investment accounts **owned
+     by the member with a strictly positive ownership share** (`member_id == member_id` and
+     `share > 0`, never the broker's `CHECKING` account and never a co-owned account owned by
+     another member, which `POST /api/goals` would refuse) by observed investment activity (direct
+     inflows, broker-cash transfers, and buy legs), then by broker-cash provider inflow, then by
+     pyramid value. `detectedMonthlyInflowEur` stays member-weighted for display and comparison;
+     `detectedInflowPrefillAmountEur` unweights the median by the suggested account's ownership
+     share (rounded to 10 €) so creating the recurring goal lets `projection::plans_for` apply the
+     member's share once without halving shared accounts.
+   - **Frontend trigger & prefill guard**: shown only when `monthlyInflowEur` is 0 or significantly
+     below `detectedMonthlyInflowEur` (`detected - monthly >= 50 €` and `detected >= 1.5 × monthly`).
+     Clicking the action opens `/goals?create=recurring&amount=<prefill>&accountId=<id>` using
+     `detectedInflowPrefillAmountEur` (falling back to `detectedMonthlyInflowEur` when no account
+     is suggested), prefilling the `RECURRING_INVESTMENT` modal for the user to confirm.
+     `projection-inflow.ts` validates safe integer account IDs (`Number.isSafeInteger`) and bounds
+     prefilled monthly amounts (`1..=1_000_000`), and `GoalsPage.tsx` filters URL `accountIds`
+     against the loaded accounts list (keeping none before accounts finish loading) so unknown IDs
+     never trigger a 404 holdings request or an invalid submit.
 
 ### Where the mix is heading
 
@@ -258,16 +333,20 @@ one salary; see [member-profile.md](./member-profile.md).
 Three things the figure is careful about:
 
 - **Only the plans running this month count.** A plan starting next year or ended last one stays
-  on the page — it is a record the member keeps — but it is not money going out today.
+  on the page — it is a record the member keeps — but it is not money going out today. "This
+  month" is compared by month, as `ProjectionService` does: a plan ending on the 15th still pays
+  that month on both screens.
 - **The sum is not ownership-weighted**, unlike `ProjectionService.monthlyInflowEur`. It sits
   directly above the plan cards, which each print their raw `monthlyAmount`; two numbers
   disagreeing on one screen is worse than being approximate about a joint account.
 - **No income, no rate.** `monthlyNetIncome` is null until *both* the net-before-tax figure and
-  the withholding rate are stated; the card then asks for them and links to Settings rather than
+  the withholding rate are stated; the line then asks for them and links to Settings rather than
   inventing a denominator — the same principle as the allocation-targets form, which never guesses
   an expense on the member's behalf.
 
-The card states the benchmark **in the tooltip only** and passes no verdict of its own. A
+The rate is one line beside the section heading, total per month then rate, not a card: as a card
+in the list of plans it read as one more plan. It states the benchmark **in the tooltip only** and
+passes no verdict of its own. A
 coloured "above average" chip overstated how comparable the two figures are; the reader can place
 their own number against the one the tooltip quotes.
 
@@ -347,20 +426,35 @@ character). On a phone (`useIsMobile`, under 768px) the labels and the margin ar
 legend and the tooltip still carry the values. The legend is unchanged. The chart also carries an
 `aria-label` listing the final value of every visible scenario.
 
+### Plan cards and ended plans
+
+A plan card leads with its monthly amount at the size of a savings goal's balance. With both dates
+set it shows a time gauge, month *n* of the plan's total (both end months count, as in the
+projection): that is the only progress a plan without a target has. A plan whose end month is
+over is marked **Ended**, listed after the running ones, and says it no longer counts.
+
+That state used to be invisible: a plan saved with an end date the day after its start stopped
+paying the next month, the projection showed 0 € a month and offered to create a plan, and the
+member created a second one for the same money. When no plan is running, the projection now
+names the ended (or not yet started) plan and links to `/goals?edit=<id>`, which opens its form;
+the form warns when the end date it holds has already passed.
+
 ### Key files
 
-- `backend/src/main/java/com/picsou/model/GoalType.java`, `Goal.java`
-- `backend/src/main/java/com/picsou/dto/GoalRequest.java` — the compact constructor and the `@AssertTrue` rules
-- `backend/src/main/java/com/picsou/service/GoalService.java` — `toRecurringResponse`, `requireSavingsTarget`
-- `backend/src/main/java/com/picsou/service/ProjectionService.java`
-- `backend/src/main/java/com/picsou/service/MonteCarloSimulator.java`, `dto/RiskOutlookResponse.java` — the risk tab
-- `backend/src/main/java/com/picsou/model/GoalAllocation.java`
-- `backend/src/main/resources/db/migration/V85__goal_recurring_investment.sql`,
+- `backend-rs/src/wealth/goals/dto.rs`, `backend-rs/src/wealth/goals/repo.rs`
+- `backend-rs/src/wealth/goals/dto.rs` — the compact constructor and the `@AssertTrue` rules
+- `backend-rs/src/wealth/goals/` — `toRecurringResponse`, `requireSavingsTarget`
+- `backend-rs/src/accounts/analysis/projection.rs`
+- `backend-rs/src/accounts/analysis/inflow.rs` — detected monthly investment inflow suggestion
+- `frontend/src/pages/analysis/projection-inflow.ts` — suggestion threshold and prefill URL helpers
+- Risk tab (Monte-Carlo): `GET /api/analysis/projection/risk` is fork-only; the Java backend served it and its Rust port is pending
+- `GoalAllocation.java`
+- `backend-rs/migrations/V85__goal_recurring_investment.sql`,
   `V89__goal_allocation.sql`
 - `frontend/src/pages/goals/GoalsPage.tsx` — two sections, two form shapes, `GoalCard`, `RecurringPlanCard`
 - `frontend/src/pages/goals/AllocationPicker.tsx` — the split editor
-- `frontend/src/pages/goals/SavingsRateCard.tsx`, `plan-math.ts` — the savings rate and its
-  pure helpers
+- `frontend/src/pages/goals/SavingsRateSummary.tsx`, `plan-math.ts` — the savings rate, plan status
+  and schedule, and their pure helpers
 - `frontend/src/pages/analysis/ProjectionSection.tsx`,
   `AllocationTrajectory.tsx` — the two tabs, both labelled by `useProjectionDateLabel`
 - `frontend/src/pages/analysis/RiskOutlook.tsx` — the fan and the risk figures
@@ -478,7 +572,7 @@ after.
   clearing the split leaves the holdings table untouched
 - `AllocationPicker.test.tsx` — the account's own holdings are what is offered, ticking adds and
   removes a line, the remainder and the over-allocation messages, the two empty states
-- `SavingsRateCard.test.tsx` — the percentage, the benchmark stated once in the tooltip with no
+- `SavingsRateSummary.test.tsx` — the percentage, the benchmark stated once in the tooltip with no
   verdict on the card, only the plans running
   this month counted, the ask-for-income state instead of a computed-from-nothing rate, and
   nothing rendered when no plan is paying in
