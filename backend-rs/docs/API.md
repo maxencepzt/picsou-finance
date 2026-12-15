@@ -610,10 +610,15 @@ shared) can be ordered; preferences never leak from one viewer to another.
     "pnlPercent": 20.00,
     "priceUpdatedAt": "2026-07-20T10:00:00Z",
     "priceAsOf": "2026-07-20",
-    "priceStale": false
+    "priceStale": false,
+    "firstBuyDate": "2024-11-20"
   }
 ]
 ```
+
+`firstBuyDate` is the day of the first recorded `BUY` of the line's ticker on the account, omitted
+when the account carries no purchase history (a sync that reads positions only); the P&L
+percentage runs since then. `GET /api/accounts/holdings?accountIds=` sends it too.
 
 `currentPrice` is expressed in `quoteCurrency`. `averageBuyIn`,
 `currentValueEur`, `costBasisEur` and `pnlEur` are EUR-denominated.
