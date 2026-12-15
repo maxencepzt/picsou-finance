@@ -139,6 +139,8 @@ export function BankPicker({ id, value, placeholder, accountType, onChange }: Ba
               <button
                 type="button"
                 className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-sm hover:bg-muted pointer-coarse:py-2.5"
+                // Safari does not focus a pressed button, so the field's blur would close the list first.
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   setShowSuggestions(false)
                   onChange(item.name, item.institutionId)

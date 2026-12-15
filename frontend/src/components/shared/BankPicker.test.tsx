@@ -75,6 +75,15 @@ describe('BankPicker', () => {
     expect(screen.queryByRole('list')).not.toBeInTheDocument()
   })
 
+  it('keeps the focus in the field when a suggestion is pressed', () => {
+    institutionSearch.current = { data: [CREDIT_AGRICOLE] }
+    render(<BankPicker value="crédit" onChange={vi.fn()} />)
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: 'crédit a' } })
+
+    // Safari does not focus a pressed button: the field would blur and close the list before the click.
+    expect(fireEvent.mouseDown(screen.getByRole('button', { name: /Crédit Agricole/ }))).toBe(false)
+  })
+
   it('hides the country picker and shows no error when Enable Banking countries fail to load', () => {
     bankCountries.current = { data: undefined, isError: true, isSuccess: false }
     institutionSearch.current = { data: undefined }
