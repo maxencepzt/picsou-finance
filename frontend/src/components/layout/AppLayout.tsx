@@ -22,6 +22,7 @@ export function AppLayout() {
   useEffect(() => (hideAmounts ? tintMasks() : undefined), [hideAmounts])
   const [searchOpen, setSearchOpen] = useState(false)
   const [syncOpen, setSyncOpen] = useState(false)
+  const [syncActive, setSyncActive] = useState(false)
 
   // ⌘K on macOS, Ctrl+K elsewhere, from any page.
   useEffect(() => {
@@ -65,8 +66,11 @@ export function AppLayout() {
       </div>
       <MobileBottomNav />
       <CommandPalette open={searchOpen} onOpenChange={setSearchOpen} onSyncAll={() => setSyncOpen(true)} />
-      {/* Mounted only while open: the modal reads the status of every connector. */}
-      {syncOpen && <SyncAllModal open onOpenChange={setSyncOpen} />}
+      {/* Mounted while open or while a sync runs: the modal reads the status of every connector,
+          and unmounting mid-sync would drop the callbacks of its in-flight requests. */}
+      {(syncOpen || syncActive) && (
+        <SyncAllModal open={syncOpen} onOpenChange={setSyncOpen} onActiveSyncChange={setSyncActive} />
+      )}
       <TelemetryRuntime />
       <TelemetryConsentDialog />
       <InstanceStatusDialog />
