@@ -27,7 +27,8 @@ Installing: Chrome or Edge on Android and desktop offer *Install app* in the men
 - `frontend/public/icons/` — app icons
 - `frontend/index.html` — manifest link and iOS tags
 - Backend SPA fallback (`backend-rs/src/http/spa.rs`): the manifest must be served as a static file,
-  not as `index.html`; its `STATIC_EXTENSIONS` list has `webmanifest` but not `json`
+  not as `index.html`, and a missing one answers 404: its `STATIC_EXTENSIONS` list has `webmanifest`
+  and `json`
 
 ## Technical choices
 
@@ -35,7 +36,7 @@ Installing: Chrome or Edge on Android and desktop offer *Install app* in the men
 |---|---|---|
 | No service worker | Chrome no longer requires one to install; caching a finance app's pages or API answers offline would show stale or another session's figures, and a cached `index.html` can pin an old release after a deploy | `vite-plugin-pwa` / Workbox with an app-shell cache |
 | `manifest.json`, not `manifest.webmanifest` | Spring Boot's MIME table has no `webmanifest` entry and no property to add one; `.json` is served as `application/json`, which every browser accepts for a manifest | A `WebServerFactoryCustomizer` adding the MIME mapping |
-| `.json` added to `SpaPaths`' static extensions | A missing manifest (or locale file) must answer 404, not the SPA's `index.html` | Leaving the index fallback |
+| `json` added to `STATIC_EXTENSIONS` in `backend-rs/src/http/spa.rs` | A missing manifest (or locale file) must answer 404, not the SPA's `index.html` | Leaving the index fallback |
 | Dark theme colours only | Dark is the default theme; the manifest takes one theme colour | A `media`-specific `theme-color` per scheme |
 
 ## Gotchas / Pitfalls

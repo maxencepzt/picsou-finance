@@ -16,6 +16,11 @@ fn site() -> std::path::PathBuf {
         r#"{"name":"Picsou","short_name":"Picsou","start_url":"/","display":"standalone"}"#,
     )
     .unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        r#"{"name":"Picsou","short_name":"Picsou","start_url":"/","display":"standalone"}"#,
+    )
+    .unwrap();
     std::fs::write(dir.join("apple-touch-icon.png"), b"\x89PNG\r\n\x1a\n").unwrap();
     std::fs::write(dir.with_extension("secret"), "nope").unwrap();
     dir
@@ -57,6 +62,15 @@ async fn serves_the_web_manifest_and_touch_icon_with_expected_headers() {
         missing_manifest.status,
         StatusCode::NOT_FOUND,
         "a missing .webmanifest must 404 instead of falling back to index.html"
+    );
+
+    let json_manifest = client.get("/manifest.json").send().await;
+    assert_eq!(json_manifest.status, StatusCode::OK);
+    assert_eq!(json_manifest.json()["short_name"], "Picsou");
+    assert_eq!(
+        client.get("/missing.json").send().await.status,
+        StatusCode::NOT_FOUND,
+        "a missing .json must 404 instead of falling back to index.html"
     );
 
     let _ = std::fs::remove_file(dir.with_extension("secret"));
