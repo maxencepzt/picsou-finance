@@ -799,7 +799,9 @@ impl SyncStrategy for Strategy {
         Ok(())
     }
 
-    async fn after_commit(&self, state: &AppState, _job: &SyncJob, fetched: &Fetched) {
+    async fn after_commit(&self, state: &AppState, job: &SyncJob, fetched: &Fetched) {
+        // Recurring payments, as after an Enable Banking import.
+        crate::sync::enable_banking::service::detect_recurring(state, job.member_id).await;
         for account in &fetched.snapshot.accounts {
             if let Some(per) = &account.per {
                 per::backfill(state, per).await;
