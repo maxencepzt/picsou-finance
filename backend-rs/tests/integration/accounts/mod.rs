@@ -1,6 +1,7 @@
 //! Integration tests of the accounts module.
 
 mod analysis;
+mod analysis_performance;
 mod analysis_support;
 mod bank_value_over_quote;
 mod core;
