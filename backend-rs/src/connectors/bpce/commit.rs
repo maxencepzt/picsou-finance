@@ -1,10 +1,10 @@
 //! The write of a validated snapshot, in the sync's one transaction: accounts, their daily
 //! snapshot and transactions, the debts of loans, and the strict tagging of card settlements and
-//! loan rows on the current accounts they hit.
+//! loan rows on the current accounts they hit, then the categorization of the new rows.
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::db::DbHandle;
+use crate::db::{AsDbHandle, DbHandle};
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
 use rust_decimal::Decimal;
 
@@ -46,6 +46,8 @@ struct Write<'a> {
     synced_at: DateTime<Utc>,
     saved: HashMap<String, Account>,
     rows: HashMap<String, Rows>,
+    /// (account, row) external ids of the rows this sync inserted.
+    inserted: Vec<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -70,6 +72,7 @@ pub async fn write(
         synced_at,
         saved: HashMap::new(),
         rows: HashMap::new(),
+        inserted: Vec::new(),
     };
     for data in &snapshot.accounts {
         write.upsert_account(conn, data, provider, logo_url).await?;
@@ -78,6 +81,7 @@ pub async fn write(
     write.leave_card_copies_out_of_budget(conn).await?;
     write.tag_card_settlements(conn).await?;
     write.tag_loan_rows(conn).await?;
+    write.categorize_inserted_rows(conn).await?;
     Ok(())
 }
 
@@ -234,7 +238,13 @@ impl Write<'_> {
             };
             valuation::upsert_snapshot(&mut *conn, &ctx, &account, data.balance, ctx.today).await?;
         }
-        let rows = upsert_transactions(conn, &account, &data.transactions, self.synced_at).await?;
+        let (rows, inserted) =
+            upsert_transactions(conn, &account, &data.transactions, self.synced_at).await?;
+        self.inserted.extend(
+            inserted
+                .into_iter()
+                .map(|row| (data.external_id.clone(), row)),
+        );
         self.rows.insert(data.external_id.clone(), rows);
         self.saved.insert(data.external_id.clone(), account);
         Ok(())
@@ -595,16 +605,74 @@ impl Write<'_> {
     }
 }
 
-/// Upsert by (account, external id); rows are never deleted, manual rows never touched.
+impl Write<'_> {
+    /// The member's rules, then the brand knowledge base, over the rows this sync inserted, as the
+    /// other bank imports do; it also stamps the merchant name recurring detection groups on. It
+    /// runs after the settlement and loan tagging, so those tags keep precedence; rows imported by
+    /// an earlier sync are left alone. In a savepoint: a failure leaves the rows
+    /// uncategorized and never fails the sync.
+    async fn categorize_inserted_rows(&self, conn: &mut DbHandle<'_>) -> JobResult<()> {
+        if self.inserted.is_empty() {
+            return Ok(());
+        }
+        let mut savepoint = conn.begin().await?;
+        match self.categorize_in(&mut savepoint.as_handle()).await {
+            Ok(changed) => {
+                savepoint.commit().await?;
+                tracing::info!(
+                    "{} categorized new rows: changed={changed} (member={})",
+                    self.bank.provider(),
+                    self.member_id
+                );
+            }
+            Err(e) => {
+                savepoint.rollback().await?;
+                tracing::warn!(
+                    "{} categorization skipped (member={}): {e}",
+                    self.bank.provider(),
+                    self.member_id
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn categorize_in(&self, conn: &mut DbHandle<'_>) -> sqlx::Result<usize> {
+        let knowledge_base = self.state.ledger.knowledge_base_on(&mut *conn).await?;
+        let ctx =
+            categorize::load_context_on(&mut *conn, knowledge_base, self.member_id, self.synced_at)
+                .await?;
+        let mut changed = 0;
+        for (account, id) in &self.inserted {
+            let Some(stored) = self.rows.get(account).and_then(|rows| rows.get(id)) else {
+                continue;
+            };
+            let mut row = stored.clone();
+            categorize::auto_categorize(&mut row, &ctx);
+            if row.category_id != stored.category_id
+                || row.merchant_label != stored.merchant_label
+                || row.merchant_brand_id != stored.merchant_brand_id
+            {
+                transactions::update(&mut *conn, &row).await?;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+}
+
+/// Upsert by (account, external id); rows are never deleted, manual rows never touched. Also
+/// returns the external ids of the rows inserted.
 async fn upsert_transactions(
     conn: &mut DbHandle<'_>,
     account: &Account,
     prepared: &[PreparedTransaction],
     now: DateTime<Utc>,
-) -> JobResult<Rows> {
+) -> JobResult<(Rows, Vec<String>)> {
     let mut upserted = Rows::new();
+    let mut inserted = Vec::new();
     if prepared.is_empty() {
-        return Ok(upserted);
+        return Ok((upserted, inserted));
     }
     let mut stored: Rows = transactions::find_synced_by_account(&mut *conn, account.id, None)
         .await?
@@ -624,12 +692,13 @@ async fn upsert_transactions(
                     NewTransaction::new(account.id, tx.date, tx.label.clone(), tx.amount);
                 draft.external_id = Some(tx.external_id.clone());
                 draft.native_currency = "EUR".to_owned();
+                inserted.push(tx.external_id.clone());
                 transactions::insert(&mut *conn, &draft, now).await?
             }
         };
         upserted.insert(tx.external_id.clone(), row);
     }
-    Ok(upserted)
+    Ok((upserted, inserted))
 }
 
 /// The loan's debited account in this import, only under an IBAN the bank shows once.

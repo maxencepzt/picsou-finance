@@ -1,4 +1,5 @@
-//! CicController and CicSyncService (track T6): CIC current and savings accounts, balances only.
+//! CicController and CicSyncService (track T6): CIC current and savings accounts, balances only,
+//! and the securities portfolios (PEA, compte-titres) with their lines.
 //! The typed login is stored encrypted: a sync whose session expired logs in again with it,
 //! replaying the previous session for its remembered-device cookie, and the saver can reconnect
 //! from it without typing it again.
@@ -25,6 +26,8 @@ use serde_json::{Map, Value};
 
 use super::sidecar::flow::non_blank;
 use super::sidecar::pending::{Pending, PendingLogins};
+use super::sidecar::portfolio;
+use super::sidecar::positions::{self, Position, RawPosition};
 use super::sidecar::session;
 use super::sidecar::template::error;
 use super::sidecar::web::{SidecarInitiate, SidecarSessionState, consume};
@@ -39,12 +42,12 @@ use crate::http::client_ip::ClientIp;
 use crate::http::json::{Errors, Json, Validate};
 use crate::http::rate_limit::policies;
 use crate::ledger::accounts::{self, NewAccount};
-use crate::ledger::members;
-use crate::ledger::model::{Account, AccountType};
+use crate::ledger::model::{Account, AccountType, HoldingDraft};
 use crate::ledger::providers;
 use crate::ledger::sidecar::{SidecarBank, SidecarErrorCode, SourceSyncResult};
 use crate::ledger::sync_values::{clean, limit};
 use crate::ledger::valuation::{self, SnapshotContext};
+use crate::ledger::{holdings, members};
 use crate::routes::Routes;
 
 const BANK: SidecarBank = SidecarBank::Cic;
@@ -59,7 +62,11 @@ const SUPPORTED_TYPES: &[AccountType] = &[
     AccountType::LivretJeune,
     AccountType::Pel,
     AccountType::Cel,
+    AccountType::Pea,
+    AccountType::CompteTitres,
 ];
+/// The securities portfolios: the accounts that carry lines.
+const PORTFOLIO_TYPES: &[AccountType] = &[AccountType::Pea, AccountType::CompteTitres];
 const PENDING_CREDENTIALS_SECONDS: i64 = 600;
 const AUTH_RATE_LIMITED: &str =
     "Too many CIC authentication attempts. Please wait before retrying.";
@@ -631,6 +638,9 @@ struct AccountData {
     #[serde(rename = "type")]
     account_type: Option<AccountType>,
     balance_eur: Option<Decimal>,
+    /// A securities portfolio's only, with its lines.
+    cash_balance: Option<Decimal>,
+    positions: Option<Vec<Option<RawPosition>>>,
     snapshot_complete: Option<bool>,
 }
 
@@ -786,6 +796,14 @@ pub struct PreparedAccount {
     name: String,
     account_type: AccountType,
     balance_eur: Decimal,
+    portfolio: Option<Portfolio>,
+}
+
+/// What a securities portfolio carries on top of its balance.
+struct Portfolio {
+    cash_balance: Decimal,
+    positions: Vec<Position>,
+    invested_eur: Decimal,
 }
 
 pub struct Fetched {
@@ -814,8 +832,12 @@ fn stable_external_id(raw: Option<&str>) -> Result<String, SyncError> {
     Ok(external_id)
 }
 
-/// A partial read is refused whole rather than merged.
-fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, SyncError> {
+/// A partial read is refused whole rather than merged. Resolves the portfolios' ISINs: call it
+/// before the transaction that stores them.
+async fn prepare_accounts(
+    state: &AppState,
+    fetched: Vec<AccountData>,
+) -> Result<Vec<PreparedAccount>, SyncError> {
     if fetched.is_empty() {
         return Err(error(SidecarErrorCode::PortfolioIncomplete, NO_ACCOUNT));
     }
@@ -848,19 +870,44 @@ fn prepare_accounts(fetched: Vec<AccountData>) -> Result<Vec<PreparedAccount>, S
                 "CIC returned an account without balance",
             ));
         };
+        // Lines on a cash account, or a portfolio without its lines, cannot be stored truthfully.
+        let portfolio = match (
+            PORTFOLIO_TYPES.contains(&account_type),
+            account.cash_balance,
+            account.positions,
+        ) {
+            (false, None, None) => None,
+            (true, Some(cash_balance), Some(raw)) => {
+                let positions = positions::prepare(state, raw, "CIC").await?;
+                Some(Portfolio {
+                    invested_eur: positions::invested_amount(balance_eur, cash_balance, &positions),
+                    cash_balance,
+                    positions,
+                })
+            }
+            _ => {
+                return Err(error(
+                    SidecarErrorCode::InvalidData,
+                    "CIC returned an account whose lines do not match its kind",
+                ));
+            }
+        };
         prepared.push(PreparedAccount {
             external_id,
             name: limit(account.name.as_deref(), 100, "CIC"),
             account_type,
             balance_eur,
+            portfolio,
         });
     }
     Ok(prepared)
 }
 
-/// The table an account type comes from on the page.
+/// Where an account type comes from: the CHECKING or SAVINGS table, or the SECURITIES pages.
 fn category_of(account_type: AccountType) -> &'static str {
-    if account_type == AccountType::Checking {
+    if PORTFOLIO_TYPES.contains(&account_type) {
+        "SECURITIES"
+    } else if account_type == AccountType::Checking {
         "CHECKING"
     } else {
         "SAVINGS"
@@ -888,7 +935,7 @@ impl SyncStrategy for Strategy {
             Err(e) => return Err(e),
         };
         Ok(Fetched {
-            accounts: prepare_accounts(listing.accounts)?,
+            accounts: prepare_accounts(state, listing.accounts).await?,
             categories_read: listing.categories_read,
             provider: site.provider(),
         })
@@ -918,7 +965,16 @@ impl SyncStrategy for Strategy {
             now: state.clock.now(),
         };
         for data in &fetched.accounts {
-            upsert_account(conn, &ctx, data, fetched.provider, job.member_id, synced_at).await?;
+            upsert_account(
+                state,
+                conn,
+                &ctx,
+                data,
+                fetched.provider,
+                job.member_id,
+                synced_at,
+            )
+            .await?;
         }
         close_unlisted_accounts(conn, &ctx, fetched, &imported, job.member_id, synced_at).await
     }
@@ -942,6 +998,7 @@ impl SyncStrategy for Strategy {
 }
 
 async fn upsert_account(
+    state: &AppState,
     conn: &mut DbHandle<'_>,
     ctx: &SnapshotContext<'_>,
     data: &PreparedAccount,
@@ -959,8 +1016,8 @@ async fn upsert_account(
             account.currency = "EUR".to_owned();
             account.is_manual = false;
             account.current_balance = data.balance_eur;
-            // A livret or a current account has one number and no cash leg.
-            account.cash_balance = None;
+            // A livret or a current account has one number and no cash leg; a portfolio has one.
+            account.cash_balance = data.portfolio.as_ref().map(|p| p.cash_balance);
             account.last_synced_at = Some(synced_at);
             accounts::update(&mut *conn, &account, ctx.now).await?
         }
@@ -979,19 +1036,38 @@ async fn upsert_account(
             draft.external_account_id = Some(data.external_id.clone());
             draft.provider = Some(provider.to_owned());
             draft.is_manual = false;
-            draft.color = if data.account_type == AccountType::Checking {
-                "#ec4899"
-            } else {
-                "#f59e0b"
-            }
-            .to_owned();
+            draft.color = color_of(data.account_type).to_owned();
             draft.current_balance = data.balance_eur;
+            draft.cash_balance = data.portfolio.as_ref().map(|p| p.cash_balance);
             draft.last_synced_at = Some(synced_at);
             accounts::insert(&mut *conn, &draft, ctx.now).await?
         }
     };
+    if let Some(held) = &data.portfolio {
+        let drafts: Vec<HoldingDraft> = held.positions.iter().map(|p| p.draft(synced_at)).collect();
+        portfolio::replace_holdings(
+            state,
+            conn,
+            saved.id,
+            &drafts,
+            data.balance_eur,
+            held.invested_eur,
+        )
+        .await?;
+        return Ok(());
+    }
     valuation::upsert_snapshot(conn, ctx, &saved, data.balance_eur, ctx.today).await?;
     Ok(())
+}
+
+/// The colours the other connectors give the same kinds of account.
+fn color_of(account_type: AccountType) -> &'static str {
+    match account_type {
+        AccountType::Checking => "#ec4899",
+        AccountType::Pea => "#10b981",
+        AccountType::CompteTitres => "#3b82f6",
+        _ => "#f59e0b",
+    }
 }
 
 /// An account a complete fetch no longer lists (a closed livret) is closed at zero, not soft
@@ -1043,6 +1119,10 @@ async fn close_unlisted_accounts(
         closed.cash_balance = None;
         closed.last_synced_at = Some(synced_at);
         let saved = accounts::update(&mut *conn, &closed, ctx.now).await?;
+        if PORTFOLIO_TYPES.contains(&saved.account_type) {
+            // Its lines would otherwise keep their last value under a zero balance.
+            holdings::replace_all(&mut *conn, saved.id, &[], ctx.now).await?;
+        }
         valuation::upsert_snapshot(conn, ctx, &saved, Decimal::ZERO, ctx.today).await?;
     }
     Ok(())
