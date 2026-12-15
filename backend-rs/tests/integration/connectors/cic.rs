@@ -20,6 +20,18 @@ fn account(id: &str, kind: &str, balance: &str) -> Value {
             "balanceEur": n(balance), "snapshotComplete": true })
 }
 
+/// A securities portfolio as the sidecar returns it: its cash sits on a current account.
+fn portfolio(id: &str, kind: &str, balance: &str, positions: Vec<Value>) -> Value {
+    json!({ "externalId": id, "name": kind, "type": kind, "balanceEur": n(balance),
+            "cashBalance": 0, "positions": positions, "snapshotComplete": true })
+}
+
+fn line(isin: &str, quantity: &str, unit_cost: &str, value: &str) -> Value {
+    json!({ "isin": isin, "symbol": "SYM", "label": format!("Fonds {isin}"), "quantity": n(quantity),
+            "buyingPriceEur": n(unit_cost), "currentPrice": 1, "quoteCurrency": "EUR",
+            "currentValueEur": n(value), "pnlEur": null })
+}
+
 fn listing(accounts: Vec<Value>, categories: &[&str]) -> Value {
     json!({ "accounts": accounts, "categoriesRead": categories })
 }
@@ -185,12 +197,12 @@ async fn a_confirmed_login_stores_the_credentials_and_imports_each_account_with_
 }
 
 #[tokio::test]
-async fn an_account_type_outside_current_and_savings_fails_the_import() {
+async fn an_account_type_outside_current_savings_and_securities_fails_the_import() {
     let sidecar = MockServer::start().await;
     answer(
         &sidecar,
         "/accounts/listing",
-        listing(vec![account("1", "PEA", "10")], &["SAVINGS"]),
+        listing(vec![account("1", "ASSURANCE_VIE", "10")], &["SAVINGS"]),
     )
     .await;
     let app = app_with_sidecar(URL, &sidecar).await;
@@ -259,6 +271,44 @@ async fn every_invalid_listing_is_refused_whole() {
                                  "snapshotComplete": true }),
                 ],
                 &[],
+            ),
+            "INVALID_DATA",
+        ),
+        (
+            listing(vec![account("1", "PEA", "10")], &["SECURITIES"]),
+            "INVALID_DATA",
+        ),
+        (
+            listing(
+                vec![
+                    json!({ "externalId": "1", "type": "CHECKING", "balanceEur": n("10"), "cashBalance": 0,
+                            "positions": [], "snapshotComplete": true }),
+                ],
+                &["CHECKING"],
+            ),
+            "INVALID_DATA",
+        ),
+        (
+            listing(
+                vec![portfolio(
+                    "1",
+                    "PEA",
+                    "10",
+                    vec![line("NOT-AN-ISIN", "1", "1", "10")],
+                )],
+                &["SECURITIES"],
+            ),
+            "INVALID_DATA",
+        ),
+        (
+            listing(
+                vec![portfolio(
+                    "1",
+                    "PEA",
+                    "10",
+                    vec![json!({ "isin": "FR0000000001", "symbol": "SYM", "label": "Fonds" })],
+                )],
+                &["SECURITIES"],
             ),
             "INVALID_DATA",
         ),
@@ -1327,4 +1377,227 @@ async fn a_credit_mutuel_sync_leaves_the_accounts_imported_from_cic_alone() {
         balances(&app).await,
         vec![("cic_1".into(), d("50")), ("cic_2".into(), d("10"))]
     );
+}
+
+type HoldingRow = (
+    String,
+    String,
+    Option<String>,
+    Decimal,
+    Option<Decimal>,
+    Decimal,
+);
+
+async fn holdings(app: &TestApp) -> Vec<HoldingRow> {
+    picsou::db::query_as(
+        "SELECT a.external_account_id, h.ticker, h.isin, h.quantity, h.average_buy_in, h.provider_value_eur \
+         FROM account_holding h JOIN account a ON a.id = h.account_id ORDER BY a.external_account_id, h.ticker",
+    )
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_securities_portfolio_is_imported_with_its_lines_and_its_invested_amount() {
+    let sidecar = MockServer::start().await;
+    answer(
+        &sidecar,
+        "/accounts/listing",
+        listing(
+            vec![
+                account("1001", "CHECKING", "100"),
+                portfolio(
+                    "2002",
+                    "PEA",
+                    "1300",
+                    vec![
+                        line("FR0000000001", "10", "80", "1000"),
+                        // Two lines of one instrument merge into one holding.
+                        line("fr0000000002", "1", "90", "100"),
+                        line("FR0000000002", "2", "120", "200"),
+                    ],
+                ),
+                portfolio(
+                    "3003",
+                    "COMPTE_TITRES",
+                    "50",
+                    vec![line("US0000000003", "5", "8", "50")],
+                ),
+            ],
+            &["CHECKING", "SAVINGS", "SECURITIES"],
+        ),
+    )
+    .await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, _) = admin(&app).await;
+
+    login(&sidecar, &app, &client).await;
+
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+    let rows: Vec<(String, String, String, Decimal, Option<Decimal>)> = picsou::db::query_as(
+        "SELECT external_account_id, type::text, color, current_balance, cash_balance FROM account \
+         ORDER BY external_account_id",
+    )
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "cic_1001".into(),
+                "CHECKING".into(),
+                "#ec4899".into(),
+                d("100"),
+                None
+            ),
+            (
+                "cic_2002".into(),
+                "PEA".into(),
+                "#10b981".into(),
+                d("1300"),
+                Some(d("0"))
+            ),
+            (
+                "cic_3003".into(),
+                "COMPTE_TITRES".into(),
+                "#3b82f6".into(),
+                d("50"),
+                Some(d("0"))
+            ),
+        ]
+    );
+    assert_eq!(
+        holdings(&app).await,
+        vec![
+            (
+                "cic_2002".into(),
+                "FR0000000001".into(),
+                Some("FR0000000001".into()),
+                d("10"),
+                Some(d("80")),
+                d("1000")
+            ),
+            (
+                "cic_2002".into(),
+                "FR0000000002".into(),
+                Some("FR0000000002".into()),
+                d("3"),
+                Some(d("110")),
+                d("300")
+            ),
+            (
+                "cic_3003".into(),
+                "US0000000003".into(),
+                Some("US0000000003".into()),
+                d("5"),
+                Some(d("8")),
+                d("50")
+            ),
+        ],
+        "without OpenFIGI the ISIN is the ticker"
+    );
+    let invested: Decimal = picsou::db::query_scalar(
+        "SELECT s.invested_amount FROM balance_snapshot s JOIN account a ON a.id = s.account_id \
+         WHERE a.external_account_id = 'cic_2002'",
+    )
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        invested,
+        d("1130"),
+        "10 x 80 + 3 x 110, the cash being zero"
+    );
+}
+
+#[tokio::test]
+async fn a_portfolio_closes_with_its_lines_only_when_the_securities_pages_were_read() {
+    let sidecar = MockServer::start().await;
+    let pea = portfolio(
+        "2002",
+        "PEA",
+        "1100",
+        vec![
+            line("FR0000000001", "10", "80", "1000"),
+            line("FR0000000002", "1", "90", "100"),
+        ],
+    );
+    answer(
+        &sidecar,
+        "/accounts/listing",
+        listing(
+            vec![account("1001", "CHECKING", "100"), pea],
+            &["CHECKING", "SAVINGS", "SECURITIES"],
+        ),
+    )
+    .await;
+    let app = app_with_sidecar(URL, &sidecar).await;
+    let (client, _) = admin(&app).await;
+    login(&sidecar, &app, &client).await;
+    assert_eq!(holdings(&app).await.len(), 2);
+
+    // A line sold since: the holdings are replaced, not merged.
+    sidecar.reset().await;
+    let sold = portfolio(
+        "2002",
+        "PEA",
+        "1000",
+        vec![line("FR0000000001", "10", "80", "1000")],
+    );
+    answer(
+        &sidecar,
+        "/accounts/listing",
+        listing(
+            vec![account("1001", "CHECKING", "100"), sold],
+            &["CHECKING", "SAVINGS", "SECURITIES"],
+        ),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(holdings(&app).await.len(), 1);
+
+    // No securities pages read (the in-process connector never reads them): the portfolio stays.
+    sidecar.reset().await;
+    answer(
+        &sidecar,
+        "/accounts/listing",
+        listing(
+            vec![account("1001", "CHECKING", "100")],
+            &["CHECKING", "SAVINGS"],
+        ),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(status(&client).await["syncStatus"], "SUCCESS");
+    assert_eq!(
+        balances(&app).await,
+        vec![
+            ("cic_1001".into(), d("100")),
+            ("cic_2002".into(), d("1000"))
+        ]
+    );
+    assert_eq!(holdings(&app).await.len(), 1);
+
+    // Read and no longer listed: closed at zero, its lines removed.
+    sidecar.reset().await;
+    answer(
+        &sidecar,
+        "/accounts/listing",
+        listing(
+            vec![account("1001", "CHECKING", "100")],
+            &["CHECKING", "SAVINGS", "SECURITIES"],
+        ),
+    )
+    .await;
+    assert_eq!(client.post("/api/cic/sync").send().await.status, 202);
+    settle(&app).await;
+    assert_eq!(
+        balances(&app).await,
+        vec![("cic_1001".into(), d("100")), ("cic_2002".into(), d("0"))]
+    );
+    assert!(holdings(&app).await.is_empty());
 }

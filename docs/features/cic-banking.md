@@ -1,6 +1,6 @@
 # Feature: CIC and Crédit Mutuel online-banking sync (livrets)
 
-> Last updated: 2026-12-04
+> Last updated: 2026-12-15
 
 ## Context
 
@@ -106,8 +106,9 @@ balance.
   preprocessing the full page once instead of parsing it again for category discovery.
   `/accounts` keeps its existing bare-list response for older backends.
   External id `cic_<account number digits>`.
-- **Backend**: `CicSyncService`, shaped like `CmesSyncService` (stored credentials, re-login with the
-  previous session, daily source `cic`), balance-only accounts with `upsertSnapshot`. Migration
+- **Backend**: `backend-rs/src/connectors/cic/mod.rs`, shaped like the CMES sync (stored credentials,
+  re-login with the previous session, daily source `cic`), balance-only accounts with
+  `valuation::upsert_snapshot`, and securities portfolios (below). Migration
   V121 `cic_session`, folded into `sidecar_session` by V142. `/api/cic/*`, `/api/cic/auth/complete` given 180 s in nginx.
   `/auth/initiate` and `/auth/reconnect` share 5 password checks per IP per 15 min; `/auth/complete`
   has its own 10, so retyped SMS codes do not use them up. An account a complete fetch no longer
@@ -205,21 +206,36 @@ espèce"). It is named after its type, since the page's label carries the holder
 and `COMPTE_TITRES` types before it calls `/accounts/listing` on such a customer. A customer whose accounts
 page announces no portfolio is never sent to these pages.
 
-On the backend, `CicSyncService` accepts the `PEA` and `COMPTE_TITRES` types only with their lines
-(and refuses lines on a cash account). `BrokeragePositions`, shared with nothing else yet, resolves
-each ISIN to a ticker (`OpenFigiIsinConverter`), merges two lines resolving to the same ticker, refuses
-a quote without its currency, and replaces the account's holdings on each sync. The snapshot carries
-the invested amount: each line's unit cost times its quantity, on top of the cash. A portfolio belongs
-to the `SECURITIES` category, so it is closed at zero, its holdings removed, only when the sidecar
-says the portfolio pages were read and no longer list it. A customer who closes their last portfolio
-is the exception: the accounts page then stops announcing portfolios, the sidecar does not read the
-portfolio pages, and the account keeps its last value until it is removed by hand. The rules are the ones
-`BourseDirectSyncService` and `BoursoSyncService` apply in their own private copies; moving those
-two onto the shared class is left for a refactor of its own.
+On the backend (`backend-rs/src/connectors/cic/mod.rs`), the sync accepts the `PEA` and
+`COMPTE_TITRES` types only with their lines and their `cashBalance`, and refuses lines on a cash
+account (`INVALID_DATA`). `connectors/sidecar/positions.rs`, shared with nothing else yet, resolves
+each ISIN to a ticker (the OpenFIGI seam, the ISIN itself without it), merges two lines resolving to the
+same ticker, refuses a quote without its currency, and any unreadable line refuses the whole listing.
+The account is then written as the other brokerage syncs write theirs
+(`connectors/sidecar/portfolio.rs::replace_holdings`): holdings replaced wholesale, so a line sold since
+goes, and the day's snapshot carries the invested amount: the cash plus each line's unit cost times its
+quantity (value minus latent gain without a unit cost; the balance itself, no gain, when a line has
+neither). PEA is coloured `#10b981`, compte-titres `#3b82f6`, as Bourse Direct does. A portfolio
+belongs to the `SECURITIES` category, so it is closed at zero, its holdings removed, only when the
+sidecar says the portfolio pages were read and no longer list it. A customer who closes their last
+portfolio is the exception: the accounts page then stops announcing portfolios, the sidecar does not
+read the portfolio pages, and the account keeps its last value until it is removed by hand. The rules
+are the ones the Bourse Direct and BoursoBank syncs apply in their own private copies; moving those two
+onto the shared module is left for a refactor of its own.
+
+**Portfolios need the Python sidecar.** Only `services/cic-auth` reads them: run it
+(`APP_NATIVE_SIDECARS=false`, or the `cic-auth` container) for a customer with securities. The
+in-process connector (`backend-rs/src/native_sidecars/cic.rs`) does not parse the family layout nor
+the portfolio pages: on a page sorted by family it fails with `UPSTREAM_FORMAT_CHANGED` (an unnamed
+table with balances) rather than importing part of it, and it never reports `SECURITIES` in
+`categoriesRead`, so portfolios imported earlier by the Python sidecar are kept as they were, never
+closed at zero, but are no longer updated until the Python sidecar runs again.
 
 To use the connector for Banque Transatlantique, point it at that site:
-`CIC_BASE_URL=https://www.banquetransatlantique.com`. One instance reads one of the two sites, and the
-connection keeps the CIC name in the interface.
+`CIC_BASE_URL=https://www.banquetransatlantique.com`, set on the Python `cic-auth` sidecar (the
+deployment on the Pi does this; the backend's own `CIC_BASE_URL` only steers the in-process connector,
+which cannot read that site's layout). One instance reads one of the two sites, and the connection
+keeps the CIC name in the interface.
 
 Not read: the "Type de valeur" view of the detail page (refused), orders and trade confirmations
 (`PORT_OrdresLst.aspx`, `avis_operes.aspx`), life insurance.
