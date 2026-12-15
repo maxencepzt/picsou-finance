@@ -111,9 +111,13 @@ export function DashboardPage() {
     return filtered.map(d => ({ ...d, percentage: (d.balanceEur / total) * 100 }))
   }, [data, wealthMode])
 
-  const { data: history } = useHistory(chartAccountIds, RANGE_MONTHS[range])
+  const { data: history, isFetching: isHistoryFetching } = useHistory(chartAccountIds, RANGE_MONTHS[range])
   const { data: monthHistory } = useHistory(allAccountIds, 1)
-  const { data: intraday } = useNetWorthIntraday(chartAccountIds, range === '24H')
+  const { data: intraday, isFetching: isIntradayFetching } = useNetWorthIntraday(chartAccountIds, range === '24H')
+  // The skeleton covers the first load only; a fetched empty series is the "no history" state.
+  const chartLoading = range === '24H'
+    ? intraday === undefined && isIntradayFetching
+    : history === undefined && isHistoryFetching
   const pnlFromDate = rangeStart(range, now)
   const { data: pnlData } = usePnl(investmentAccountIds, pnlFromDate)
   const holdingAccountIds = useMemo(
@@ -249,7 +253,7 @@ export function DashboardPage() {
             </div>
           </CardHeader>
           <CardContent className="flex min-h-0 flex-1 flex-col">
-            <NetWorthChart data={history ?? []} intraday={intraday ?? []} range={range} totalLabel={modeLabel} />
+            <NetWorthChart data={history ?? []} intraday={intraday ?? []} range={range} totalLabel={modeLabel} loading={chartLoading} />
           </CardContent>
         </Card>
         <AllocationCard distribution={displayDistribution} />

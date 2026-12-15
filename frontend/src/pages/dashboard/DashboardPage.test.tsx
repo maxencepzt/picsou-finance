@@ -10,6 +10,8 @@ const favouriteAccountsSpy = vi.hoisted(() =>
   vi.fn<(props: { holdingAccountIds: ReadonlySet<number>; pnlFromDate?: string }) => null>(() => null),
 )
 
+const netWorthChartSpy = vi.hoisted(() => vi.fn<(props: { loading?: boolean }) => null>(() => null))
+
 const hooks = vi.hoisted(() => ({
   useDashboard: vi.fn(),
   useNetWorthIntraday: vi.fn(),
@@ -47,9 +49,13 @@ vi.mock('@/components/shared/CurrencyDisplay', () => ({
 vi.mock('@/components/shared/PageHeader', () => ({
   PageHeader: ({ title, actions }: { title: string; actions?: ReactNode }) => <header><h1>{title}</h1>{actions}</header>,
 }))
-vi.mock('@/components/shared/NetWorthChart', () => ({ NetWorthChart: () => null }))
+vi.mock('@/components/shared/NetWorthChart', () => ({ NetWorthChart: netWorthChartSpy }))
 // The period switch now sits in the card header; its scroll strip needs a ResizeObserver jsdom lacks.
-vi.mock('@/components/shared/TimeRangeSelector', () => ({ TimeRangeSelector: () => null }))
+vi.mock('@/components/shared/TimeRangeSelector', () => ({
+  TimeRangeSelector: ({ onChange }: { onChange: (r: string) => void }) => (
+    <button type="button" onClick={() => onChange('24H')}>range-24h</button>
+  ),
+}))
 vi.mock('@/components/shared/DistributionPie', () => ({ DistributionPie: () => null }))
 vi.mock('@/components/shared/LoadingSkeleton', () => ({ LoadingSkeleton: () => null }))
 vi.mock('@/components/shared/ErrorState', () => ({
@@ -324,5 +330,38 @@ describe('DashboardPage loading and pinned accounts', () => {
     expect([...(props?.holdingAccountIds ?? [])]).toEqual([1])
     // The default 1Y range starts on a local calendar date.
     expect(props?.pnlFromDate).toMatch(/^\d{4}-\d{2}-\d{2}$/)
+  })
+})
+
+describe('DashboardPage net worth chart loading', () => {
+  beforeEach(() => {
+    hooks.useDashboard.mockReturnValue({ data: DASHBOARD_DATA, isLoading: false })
+    hooks.usePnl.mockReturnValue({ data: undefined })
+    hooks.useBankSyncStatus.mockReturnValue({ data: [] })
+    netWorthChartSpy.mockClear()
+  })
+
+  const lastLoading = () => netWorthChartSpy.mock.calls.at(-1)?.[0].loading
+
+  it('shows the skeleton while the first history load runs, not the empty state', () => {
+    hooks.useNetWorthIntraday.mockReturnValue({ data: undefined, isFetching: false })
+    hooks.useHistory.mockReturnValue({ data: undefined, isFetching: true })
+    renderDashboard()
+    expect(lastLoading()).toBe(true)
+  })
+
+  it('shows the empty state once an empty history has loaded', () => {
+    hooks.useNetWorthIntraday.mockReturnValue({ data: undefined, isFetching: false })
+    hooks.useHistory.mockReturnValue({ data: [], isFetching: false })
+    renderDashboard()
+    expect(lastLoading()).toBe(false)
+  })
+
+  it('follows the intraday query on 24H', () => {
+    hooks.useHistory.mockReturnValue({ data: [], isFetching: false })
+    hooks.useNetWorthIntraday.mockReturnValue({ data: undefined, isFetching: true })
+    renderDashboard()
+    fireEvent.click(screen.getByText('range-24h'))
+    expect(lastLoading()).toBe(true)
   })
 })
