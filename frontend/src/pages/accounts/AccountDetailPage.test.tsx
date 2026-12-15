@@ -91,17 +91,14 @@ vi.mock('@/components/shared/NetWorthChart', () => ({
 vi.mock('@/components/shared/HoldingsTable', () => ({
   HoldingsTable: ({
     holdings,
-    onSelect,
     onDelete,
   }: {
     holdings: Array<{ ticker: string; name: string | null }>
-    onSelect?: (h: { ticker: string; name: string | null }) => void
     onDelete?: (h: { ticker: string; name: string | null }) => void
   }) => (
     <div data-testid="holdings-table">
       {holdings.map((h) => (
         <div key={h.ticker}>
-          <button type="button" onClick={() => onSelect?.(h)}>{`select-${h.ticker}`}</button>
           <button type="button" onClick={() => onDelete?.(h)}>{`delete-${h.ticker}`}</button>
         </div>
       ))}

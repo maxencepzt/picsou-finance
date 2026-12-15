@@ -9,7 +9,7 @@ import { useTableSort, type SortColumns } from '@/hooks/use-table-sort'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { cn, formatPercent } from '@/lib/utils'
-import { Pencil, Tags, Trash2 } from 'lucide-react'
+import { Pencil, Trash2 } from 'lucide-react'
 import {
   Table,
   TableBody,
@@ -40,13 +40,11 @@ const HOLDING_COLUMNS: SortColumns<HoldingResponse, HoldingSortKey> = {
 
 interface HoldingsTableProps {
   holdings: HoldingResponse[]
-  onSelect?: (holding: HoldingResponse) => void
   onEdit?: (holding: HoldingResponse) => void
-  onClassify?: (holding: HoldingResponse) => void
   onDelete?: (holding: HoldingResponse) => void
 }
 
-export function HoldingsTable({ holdings, onSelect, onEdit, onClassify, onDelete }: HoldingsTableProps) {
+export function HoldingsTable({ holdings, onEdit, onDelete }: HoldingsTableProps) {
   const money = useMoney()
   const { t } = useTranslation()
   // The biggest line first is what the reader is nearly always after; the account detail page
@@ -57,8 +55,6 @@ export function HoldingsTable({ holdings, onSelect, onEdit, onClassify, onDelete
   })
 
   if (holdings.length === 0) return null
-
-  const hasActions = Boolean(onEdit || onClassify || onDelete)
 
   return (
     <Card>
@@ -77,24 +73,12 @@ export function HoldingsTable({ holdings, onSelect, onEdit, onClassify, onDelete
               <SortableTableHead sortKey="value" sort={sort} onSort={toggle} align="right">{t('portfolio.value')}</SortableTableHead>
               <SortableTableHead sortKey="pnl" sort={sort} onSort={toggle} align="right">{t('holdings.pnl')}</SortableTableHead>
               <SortableTableHead sortKey="pnlPercent" sort={sort} onSort={toggle} align="right">{t('holdings.pnlPercent')}</SortableTableHead>
-              {hasActions && <TableHead />}
+              {(onEdit || onDelete) && <TableHead />}
             </TableRow>
           </TableHeader>
           <TableBody>
             {rows.map((h) => (
-              <TableRow
-                key={h.ticker}
-                tabIndex={onSelect ? 0 : undefined}
-                onClick={onSelect ? () => onSelect(h) : undefined}
-                onKeyDown={onSelect ? (e) => {
-                  if (e.target !== e.currentTarget) return
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault()
-                    onSelect(h)
-                  }
-                } : undefined}
-                className={cn(onSelect && 'cursor-pointer')}
-              >
+              <TableRow key={h.ticker}>
                 <TableCell>
                   <div className="flex items-center gap-2">
                     <HoldingLogo logoUrl={h.logoUrl} logoUrlDark={h.logoUrlDark} ticker={h.ticker} name={h.name} />
@@ -124,9 +108,8 @@ export function HoldingsTable({ holdings, onSelect, onEdit, onClassify, onDelete
                 <TableCell className={cn('text-right', h.pnlPercent != null && h.pnlPercent >= 0 ? 'text-gain' : h.pnlPercent != null && h.pnlPercent < 0 ? 'text-loss' : '')}>
                   {h.pnlPercent != null ? formatPercent(h.pnlPercent, { signed: true }) : '\u2014'}
                 </TableCell>
-                {hasActions && (
-                  // The row opens the detail; a button in this cell must not open it too.
-                  <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
+                {(onEdit || onDelete) && (
+                  <TableCell className="text-right">
                     <div className="inline-flex items-center gap-1">
                       {onEdit && (
                         <Button
@@ -138,18 +121,6 @@ export function HoldingsTable({ holdings, onSelect, onEdit, onClassify, onDelete
                           onClick={() => onEdit(h)}
                         >
                           <Pencil className="size-4" aria-hidden="true" />
-                        </Button>
-                      )}
-                      {onClassify && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="text-muted-foreground hover:text-foreground"
-                          aria-label={t('analysis.classification.action')}
-                          onClick={() => onClassify(h)}
-                        >
-                          <Tags className="size-4" aria-hidden="true" />
                         </Button>
                       )}
                       {onDelete && (
