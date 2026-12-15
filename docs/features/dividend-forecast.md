@@ -133,10 +133,11 @@ A CORUM Life coupon (ticker `CORUM-LIFE-<CODE>`, budget-neutral) is listed too, 
 `countsInBudget` false like every assurance-vie dividend.
 
 Each line also carries `amountEur`: the credit (`amount`, in `currency`) converted to EUR. A EUR
-credit passes through unchanged; another currency is multiplied by `PriceService.getFxRateEur`,
-asked once per currency per request, and rounded to 2 dp. `PriceProviderPort` keeps no FX
-history, so the rate is the latest one, not the rate of `receivedDate`. With no rate the field is
-an explicit `null` (`@JsonInclude(ALWAYS)`), never the unconverted amount.
+credit passes through unchanged; another currency is multiplied by `PriceRead::fx_rate_eur`,
+asked once per currency per request, and rounded to 2 dp half-up (`amount_eur` in
+`backend-rs/src/wealth/dividends/receipt.rs`). The price source keeps no FX history, so the rate is
+the latest one, not the rate of `receivedDate`. With no rate the field is an explicit `null`
+(`#[serialize_always]`), never the unconverted amount.
 
 ### API
 
@@ -162,7 +163,7 @@ notifier (iOS, 2.0) can use to tell "already sent" from "new".
 - `backend-rs/src/market/yahoo.rs` (`fetchDividendHistory`), `backend-rs/src/market/nasdaq.rs`
 - `backend-rs/src/wealth/dividends/history.rs` — weekly refresh, merge of both sources
 - `backend-rs/src/wealth/dividends/` — cadence, projection, lag, SCPI, budget flag
-- `DividendReceiptService.java` — recognises received dividends, `received` list
+- `backend-rs/src/wealth/dividends/receipt.rs` — recognises received dividends, `received` list
 - `backend-rs/src/wealth/dividends/mod.rs`
 - `backend-rs/migrations/V116__dividend_forecast.sql` — `dividend_source`, `dividend_event`, SCPI fields,
   `revenus-capital` category back-fill

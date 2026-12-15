@@ -44,6 +44,7 @@ pub fn fix_account(a: &mut Account) {
     a.provider_invested_eur = column_opt(a.provider_invested_eur, 8);
     a.provider_paid_in_eur = column_opt(a.provider_paid_in_eur, 8);
     a.scheduled_payment_eur = column_opt(a.scheduled_payment_eur, 8);
+    a.deposit_ceiling = column_opt(a.deposit_ceiling, 2);
 }
 
 pub fn fix_accounts(list: &mut [Account]) {

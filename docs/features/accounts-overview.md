@@ -233,10 +233,11 @@ another type is one entry in `OPENING_DATE_TYPES`.
 
 `accountCeiling` (`lib/ceiling.ts`) says how far an account is into its ceiling, or null when it has
 none: a livret's balance against `savingsConfig.ceiling`, or a PEA's contributions against
-`account.deposit_ceiling` (V1000, nullable; the form field "Contribution ceiling" is offered for a
+`account.deposit_ceiling` (V1000, its SQLite twin `src/db/sqlite/migrations/V1000__account_deposit_ceiling.sql`, nullable; the form field "Contribution ceiling" is offered for a
 `PEA` only, null keeps the stored value like `openedAt`) or, unset, `PEA_DEFAULT_DEPOSIT_CEILING`
 (150 000 €; a PEA jeune states 20 000 €). The PEA figure is the cost basis: the detail page's
 "Capital invested", else `AccountResponse.investedEur`, which the API fills for a `PEA` only
+(`AccountResponse::from_valuation` in `backend-rs/src/accounts/dto.rs`)
 (shortcut: cost basis approximates net deposits; reinvested dividends and gains differ).
 
 `CeilingRing` (`components/shared/CeilingRing.tsx`) draws it as a `role="meter"` ring: `--primary`

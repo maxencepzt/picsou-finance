@@ -395,6 +395,81 @@ async fn the_history_refresh_stores_yahoo_events_in_eur_with_nasdaqs_declared_di
 }
 
 #[tokio::test]
+async fn a_received_dividend_carries_its_amount_in_euros_or_an_explicit_null() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let yahoo = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v8/finance/chart/USDEUR=X"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"chart":{"result":[{"meta":{"currency":"EUR","regularMarketPrice":0.9}}]}}"#,
+            "application/json",
+        ))
+        .expect(1)
+        .mount(&yahoo)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v8/finance/chart/CHFEUR=X"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&yahoo)
+        .await;
+    let app = TestApp::builder()
+        .with_admin()
+        .env("YAHOO_FINANCE_BASE_URL", yahoo.uri())
+        .spawn()
+        .await;
+    let admin = app.login_admin().await;
+    let member: i64 =
+        picsou::db::query_scalar("SELECT member_id FROM app_user WHERE username = 'admin'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    let cto = account(
+        &app,
+        NewAccount::new(member, "CTO", AccountType::CompteTitres),
+    )
+    .await
+    .id;
+    for (ticker, amount, currency) in [
+        ("EU.PA", "10.00", "EUR"),
+        ("US1", "12.34", "USD"),
+        ("US2", "1.00", "USD"),
+        ("CH", "5.00", "CHF"),
+    ] {
+        picsou::db::query(&format!(
+            "INSERT INTO \"transaction\" (account_id, date, description, amount, native_currency, tx_type, ticker, created_at, is_manual) \
+             VALUES ({cto}, '2026-01-10', 'DIV {ticker}', {amount}, '{currency}', 'DIVIDEND', '{ticker}', now(), false)"
+        ))
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    }
+
+    let raw = admin
+        .get("/api/dividends/received?days=30")
+        .send()
+        .await
+        .text();
+    let body: Value = serde_json::from_str(&raw).unwrap();
+    let amount_eur = |ticker: &str| {
+        body.as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["ticker"] == ticker)
+            .unwrap()["amountEur"]
+            .to_string()
+    };
+    assert_eq!(amount_eur("EU.PA"), "10.00000000");
+    // 12.34 x 0.9, at the scale Java's setScale(2, HALF_UP) writes; one rate lookup per currency.
+    assert_eq!(amount_eur("US1"), "11.11");
+    assert_eq!(amount_eur("US2"), "0.90");
+    // No rate: written as null rather than left out, so the client can count what it skipped.
+    assert!(raw.contains(r#""amountEur":null"#), "{raw}");
+    assert_eq!(amount_eur("CH"), "null");
+}
+
+#[tokio::test]
 async fn a_credit_that_does_not_fit_the_amount_is_left_alone() {
     let f = Fixture::new().await;
     let cto = f.cto("CTO", None).await;

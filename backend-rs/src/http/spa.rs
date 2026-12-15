@@ -28,6 +28,8 @@ const STATIC_EXTENSIONS: &[&str] = &[
     "ttf",
     "eot",
     "webmanifest",
+    // The PWA manifest: a browser handed the index as a manifest reports a broken app.
+    "json",
 ];
 
 fn has_static_extension(path: &str) -> bool {

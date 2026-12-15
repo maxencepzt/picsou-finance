@@ -17,9 +17,11 @@ use super::forecast::{self, Origin};
 use super::model::{DividendEvent, DividendSource, sources_by_ticker, sources_by_ticker_on};
 use crate::AppState;
 use crate::error::AppResult;
+use crate::ledger::decimal::{HALF_UP, set_scale};
 use crate::ledger::model::{
     Account, AccountHolding, AccountType, CategoryKind, Transaction, TransactionType,
 };
+use crate::ledger::prices::PriceRead;
 use crate::ledger::transfers::DividendClassifier;
 use crate::ledger::{access, accounts, categorize, holdings, transactions};
 
@@ -80,6 +82,10 @@ pub struct ReceivedDividendResponse {
     #[serde(with = "rust_decimal::serde::arbitrary_precision_option")]
     pub amount_per_share: Option<Decimal>,
     pub counts_in_budget: bool,
+    /// `amount` in EUR at the latest FX rate; an explicit null when no rate is available.
+    #[serialize_always]
+    #[serde(with = "rust_decimal::serde::arbitrary_precision_option")]
+    pub amount_eur: Option<Decimal>,
 }
 
 pub fn clamp_days(days: i32) -> i32 {
@@ -126,6 +132,8 @@ pub async fn received(
             .into_iter()
             .filter_map(|h| by_id.get(&h.account_id).map(|a| (*a, h)))
             .collect();
+    // One rate lookup per currency for the whole list; a missing rate is remembered as None.
+    let mut rates: HashMap<String, Option<Decimal>> = HashMap::new();
     let mut out = Vec::new();
     for tx in rows {
         let Some(credited) = by_id.get(&tx.account_id) else {
@@ -151,6 +159,7 @@ pub async fn received(
             (Some(e), Some(s)) => per_share(&tx, e, s),
             _ => None,
         };
+        let amount_eur = amount_eur(&*state.ledger.prices, &tx, &mut rates).await;
         out.push(ReceivedDividendResponse {
             id,
             transaction_id: tx.id,
@@ -166,6 +175,7 @@ pub async fn received(
             amount_per_share,
             counts_in_budget: !tx.budget_neutral
                 && forecast::counts_in_budget(account.account_type, false),
+            amount_eur,
         });
     }
     out.sort_by(|a, b| {
@@ -174,6 +184,25 @@ pub async fn received(
             .then(b.transaction_id.cmp(&a.transaction_id))
     });
     Ok(out)
+}
+
+/// The credit in EUR. The price source has no FX history, so a foreign credit converts at the
+/// latest rate, not the rate of its date; None when even that is unavailable. The currency is
+/// passed as booked: `GBp` (pence) must not be upper-cased into pounds.
+async fn amount_eur(
+    prices: &dyn PriceRead,
+    tx: &Transaction,
+    rates: &mut HashMap<String, Option<Decimal>>,
+) -> Option<Decimal> {
+    let currency = tx.native_currency.as_str();
+    if currency.trim().is_empty() || currency.eq_ignore_ascii_case("EUR") {
+        return Some(tx.amount);
+    }
+    if !rates.contains_key(currency) {
+        let rate = prices.fx_rate_eur(currency).await;
+        rates.insert(currency.to_owned(), rate);
+    }
+    rates[currency].map(|rate| set_scale(tx.amount * rate, 2, HALF_UP))
 }
 
 /// The account a credit is attributed to: the one holding the line, or a same-provider sibling

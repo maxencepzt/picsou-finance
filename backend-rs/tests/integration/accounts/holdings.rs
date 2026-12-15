@@ -100,6 +100,48 @@ async fn a_recorded_price_values_the_line_and_marks_it_stale() {
 }
 
 #[tokio::test]
+async fn a_line_reports_the_day_of_its_first_recorded_buy() {
+    let app = TestApp::with_admin().await;
+    let (alice, client) = signed_in(&app, "alice").await;
+    let pea = simple(&app, alice, "PEA", "0").await;
+    let other = simple(&app, alice, "COMPTE_TITRES", "0").await;
+    holding(&app, pea, "PSB", "5", Some("150")).await;
+    holding(&app, pea, "PSA", "3", Some("10")).await;
+    for (account, date, kind) in [
+        (pea, "2025-03-04", "BUY"),
+        (pea, "2024-11-20", "BUY"),
+        (pea, "2024-01-02", "SELL"),
+        (other, "2023-01-02", "BUY"),
+    ] {
+        sql(&app, &format!(
+            "INSERT INTO \"transaction\" (account_id, date, description, amount, native_currency, tx_type, ticker, created_at, is_manual) \
+             VALUES ({account}, '{date}', 'Trade PSB', -100, 'EUR', '{kind}', 'PSB', now(), false)"
+        ))
+        .await;
+    }
+    let first_buy = |lines: &serde_json::Value, ticker: &str| {
+        lines
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["ticker"] == ticker)
+            .unwrap()
+            .get("firstBuyDate")
+            .cloned()
+    };
+
+    let lines = get_json(&client, &format!("/api/accounts/{pea}/holdings")).await;
+    assert_eq!(first_buy(&lines, "PSB"), Some(json!("2024-11-20")));
+    // No purchase history (a positions-only sync): no date rather than a guess.
+    assert_eq!(first_buy(&lines, "PSA"), None);
+    let batch = get_json(&client, &format!("/api/accounts/holdings?accountIds={pea}")).await;
+    assert_eq!(
+        first_buy(&batch[pea.to_string()], "PSB"),
+        Some(json!("2024-11-20"))
+    );
+}
+
+#[tokio::test]
 async fn a_short_positions_percentage_keeps_the_sign_of_its_pnl() {
     let app = TestApp::with_admin().await;
     let (alice, client) = signed_in(&app, "alice").await;

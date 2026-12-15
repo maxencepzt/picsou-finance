@@ -77,6 +77,84 @@ async fn a_crowdfunding_contract_keeps_the_value_typed_on_create_and_update() {
 }
 
 #[tokio::test]
+async fn a_pea_keeps_its_deposit_ceiling_and_reports_its_cost_basis() {
+    let app = TestApp::with_admin().await;
+    let admin = app.login_admin().await;
+    let pea = json!({"name": "PEA", "type": "PEA", "currency": "EUR", "isManual": true, "currentBalance": 0});
+    let mut body = pea.clone();
+    body["depositCeiling"] = json!(20000);
+    let r = admin.post("/api/accounts").json(&body).send().await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let created = r.json();
+    assert_eq!(d(&num(&created["depositCeiling"])), d("20000"));
+    let id = created["id"].as_i64().unwrap();
+    exec(&app, &format!(
+        "INSERT INTO account_holding (account_id, ticker, quantity, average_buy_in, created_at, updated_at) \
+         VALUES ({id}, 'CEIL.PA', 10, 50, now(), now()); \
+         INSERT INTO price_snapshot (ticker, date, price_eur) VALUES ('CEIL.PA', '2026-01-14', 60)"
+    ))
+    .await;
+
+    let read = admin
+        .get(&format!("/api/accounts/{id}"))
+        .send()
+        .await
+        .json();
+    assert_eq!(d(&num(&read["depositCeiling"])), d("20000"));
+    assert_eq!(d(&num(&read["investedEur"])), d("500"));
+    let list = admin.get("/api/accounts").send().await.json();
+    let listed = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == id)
+        .unwrap();
+    assert_eq!(d(&num(&listed["investedEur"])), d("500"));
+    assert_eq!(d(&num(&listed["depositCeiling"])), d("20000"));
+
+    // An update without the field keeps it, one with it replaces it.
+    let kept = admin
+        .put(&format!("/api/accounts/{id}"))
+        .json(&pea)
+        .send()
+        .await;
+    assert_eq!(kept.status, StatusCode::OK);
+    assert_eq!(d(&num(&kept.json()["depositCeiling"])), d("20000"));
+    body["depositCeiling"] = json!(150000);
+    let replaced = admin
+        .put(&format!("/api/accounts/{id}"))
+        .json(&body)
+        .send()
+        .await;
+    assert_eq!(d(&num(&replaced.json()["depositCeiling"])), d("150000"));
+
+    for refused in [json!(0), json!(-5), json!(1.234)] {
+        body["depositCeiling"] = refused.clone();
+        let r = admin
+            .put(&format!("/api/accounts/{id}"))
+            .json(&body)
+            .send()
+            .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert!(
+            r.json()["errors"]["depositCeiling"].is_string(),
+            "{refused}"
+        );
+    }
+
+    // Only a PEA reports its cost basis, and an unset ceiling is left out.
+    let me = admin_member(&app).await;
+    let cto = account(&app, me, "CTO", "COMPTE_TITRES", "100").await;
+    let other = admin
+        .get(&format!("/api/accounts/{cto}"))
+        .send()
+        .await
+        .json();
+    assert!(other.get("investedEur").is_none(), "{other}");
+    assert!(other.get("depositCeiling").is_none(), "{other}");
+}
+
+#[tokio::test]
 async fn create_validation_reports_every_field_and_a_future_opening_date() {
     let app = TestApp::with_admin().await;
     let admin = app.login_admin().await;
