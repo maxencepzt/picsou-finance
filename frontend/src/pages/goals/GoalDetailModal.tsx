@@ -12,7 +12,7 @@ import {
 } from '@/components/ui/dialog'
 import { Loader2 } from 'lucide-react'
 import { type TimeRange } from '@/components/shared/TimeRangeSelector'
-import { formatPercent } from '@/lib/utils'
+import { formatPercent, toDate } from '@/lib/utils'
 import { goalStatus } from './goal-stats'
 
 const GOAL_HISTORY_RANGES: TimeRange[] = ['7D', '1M', '3M', 'YTD', '1Y', 'ALL']
@@ -42,11 +42,11 @@ export function GoalDetailModal({ goalId, onClose }: GoalDetailModalProps) {
   // even when the "behind" badge fires.
   const baseline = useMemo(() => {
     if (!goal || !history?.length) return 0
-    const createdMs = new Date(goal.createdAt).getTime()
+    const createdMs = toDate(goal.createdAt).getTime()
     if (!Number.isFinite(createdMs)) return 0
     // First snapshot at or after createdAt is the closest proxy for "balance
     // at creation". History is sorted ascending by the backend.
-    const firstKept = history.find(p => new Date(p.date).getTime() >= createdMs)
+    const firstKept = history.find(p => toDate(p.date).getTime() >= createdMs)
     return firstKept?.total ?? history[0]?.total ?? 0
   }, [goal, history])
 
