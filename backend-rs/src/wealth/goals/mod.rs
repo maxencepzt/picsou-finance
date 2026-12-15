@@ -5,6 +5,7 @@ pub mod dto;
 pub mod months;
 pub mod progress;
 pub mod repo;
+pub mod stats;
 
 use std::collections::{HashMap, HashSet};
 
@@ -35,6 +36,7 @@ pub fn register(routes: &mut Routes) {
     routes.delete("/api/goals/{id}", delete);
     routes.get("/api/goals/{id}/history", history);
     routes.get("/api/goals/{id}/months", monthly_entries);
+    routes.get("/api/goals/{id}/recurring-stats", stats::recurring_stats);
     routes.post("/api/goals/{id}/history/extend", extend_history);
     routes.post(
         "/api/goals/{id}/history/extend/month",

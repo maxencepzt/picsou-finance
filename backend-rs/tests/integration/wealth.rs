@@ -48,7 +48,7 @@ fn all_eight_t4_controllers_are_fully_covered() {
             })
         })
         .collect();
-    assert_eq!(t4.len(), 40);
+    assert_eq!(t4.len(), 41);
     for (method, path, controller) in t4 {
         assert!(
             rust.contains(&(method.clone(), path.clone())),

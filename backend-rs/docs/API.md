@@ -416,6 +416,51 @@ Errors redirect with `ssoError={CODE}` to the page the flow came from: `/login` 
 
 ---
 
+#### `GET /api/dashboard/movers`
+
+- **Auth:** Required
+- **Query:** `limit` (int, default 5, clamped to 1–10, per list)
+
+Day-over-day moves of the held securities of the member's visible investment and employee-savings
+accounts, from each line's two newest `price_snapshot` rows of the last 10 days (keyed by ISIN for
+a line with one, else by ticker). Quantities merge across accounts at the member's share. Reads
+stored prices and stored logos only. Every key is always present; both dates are null when nothing
+has two snapshots.
+
+**Response `200` — `MoversResponse`:**
+```json
+{
+  "date": "2026-11-03", "previousDate": "2026-11-02",
+  "gainers": [{ "ticker": "AAPL", "name": "Apple", "logoUrl": "/api/instrument-logos/AAPL?v=1",
+                "priceEur": 190.10, "previousPriceEur": 185.00, "changePercent": 2.76,
+                "valueEur": 3802.00, "valueChangeEur": 102.00 }],
+  "losers": []
+}
+```
+
+---
+
+#### `GET /api/spending/by-merchant`
+
+- **Auth:** Required
+- **Query:** `period` (`CYCLE` default, or `YTD`), `anchor` (ISO date, default today), `limit`
+  (int, default 10, clamped to 1–25)
+
+The expenses of `/api/spending/by-category` (same window and exclusions: hidden accounts,
+budget-neutral rows, transfer categories, credits) grouped by merchant: `brand:<id>` for a matched
+brand, else `label:<match key>` of the merchant label or the cleaned counterparty / description.
+`total` covers every expense, listed or not; `share` is a percentage of it (0–100). `logoUrl` is
+the brand logo proxy only when the member enabled logo fetching, else null.
+
+**Response `200` — `MerchantSpendingResponse`:**
+```json
+{ "from": "2026-10-25", "to": "2026-11-24", "total": 1834.20,
+  "merchants": [{ "key": "brand:12", "label": "Carrefour", "logoUrl": null,
+                  "amount": 412.30, "count": 7, "share": 22.48 }] }
+```
+
+---
+
 ### 3. Accounts — `/api/accounts`
 
 #### `GET /api/accounts`
@@ -1400,6 +1445,27 @@ answer `400` for a recurring plan: they count towards a deadline it does not hav
 - **Path:** `yearMonth` in format `yyyy-MM`
 
 **Response `200` — `GoalMonthEntryResponse`** (with `override: null`).
+
+---
+
+#### `GET /api/goals/{id}/recurring-stats`
+
+- **Auth:** Required
+
+A recurring plan's `BUY` rows of its allocation tickers on its accounts, over the last 12 calendar
+months (the current one included) cut to the plan's start and end dates. Amounts are weighted by
+the member's ownership share; the value is the bought quantity at today's price. Every key is
+always present: `currentValueEur` and the gains are null when a bought ticker has no price, the
+gains also when nothing was bought.
+
+**Response `200` — `RecurringStatsResponse`:**
+```json
+{ "from": "2026-01-15", "to": "2026-11-03",
+  "investedEur": 1887.00, "purchases": 4, "monthsWithPurchase": 3, "monthsElapsed": 11,
+  "currentValueEur": 2200.00, "gainEur": 313.00, "gainPercent": 16.59 }
+```
+
+**Errors:** 400 for a savings target, 404 for another member's goal
 
 ---
 

@@ -1,6 +1,6 @@
 # Feature: Dashboard movers
 
-> Last updated: 2026-11-03
+> Last updated: 2026-12-15
 
 ## Context
 
@@ -12,19 +12,21 @@ the dashboard can show the top gainers and losers without a provider call on ren
 
 `GET /api/dashboard/movers?limit=5` (`limit` clamped to 1..10, per list).
 
-1. **Perimeter**: the member's readable accounts (`AccountAccessResolver.readableAccounts`), not
-   hidden, of a type that holds positions: `AccountType.isInvestment()` (PEA, COMPTE_TITRES,
-   CRYPTO, ASSURANCE_VIE, PER) plus EMPLOYEE_SAVINGS.
-2. **Positions**: `AccountHoldingRepository.findPositiveByAccountIdIn`, merged by upper-cased
-   ticker across accounts. Each line's quantity is weighted by the member's ownership share
-   (`AccountAccessResolver.weigh`, the same rule as `DashboardService`), then summed.
-3. **Prices**: `PriceSnapshotRepository.findRecentByTickers` over the last 10 days, one query.
-   A ticker needs two snapshot days; its two newest give `priceEur` and `previousPriceEur`.
+1. **Perimeter**: the member's readable accounts (`access::readable_accounts`), not hidden, of a
+   type that holds positions: `AccountType::is_investment()` (PEA, COMPTE_TITRES, CRYPTO,
+   ASSURANCE_VIE, PER, PRECIOUS_METALS, BROKERAGE) plus EMPLOYEE_SAVINGS.
+2. **Positions**: `holdings::find_positive_by_accounts`, merged across accounts under the key
+   valuation prices a line by (`valuation::price_key`): the ISIN of a line with one on a non-crypto
+   account (#706), else the upper-cased ticker. Each line's quantity is weighted by the member's
+   ownership share (`access::weigh`, the same rule as the dashboard), then summed. The first
+   ticker and name seen are shown.
+3. **Prices**: `prices::two_latest_prices` over the last 10 days, one query. A key needs two
+   snapshot days; its two newest give `priceEur` and `previousPriceEur`.
 4. **Figures**: `changePercent = (p1 − p0) / p0 × 100` (2 dp), `valueEur = qty × p1`,
    `valueChangeEur = qty × (p1 − p0)` (2 dp, share-weighted quantity).
 5. **Split**: `changePercent > 0` → `gainers` (desc), `< 0` → `losers` (asc), ties by ticker,
    each cut to `limit`. `0.00` sits in neither list.
-6. **Logo**: `InstrumentLogoService.storedUrls` (one query, no network) for tickers held on a
+6. **Logo**: `instrument_logo::stored_urls` (one query, no network) for tickers held on a
    non-crypto account; crypto lines and tickers with no stored mark get `logoUrl: null`.
 
 ```json
@@ -39,7 +41,7 @@ the dashboard can show the top gainers and losers without a provider call on ren
 
 `date` / `previousDate` are the newest latest-day and the newest previous-day among the compared
 tickers; both are null (and the lists empty) when no held ticker has two snapshots. Every key is
-always present: the DTO is `@JsonInclude(ALWAYS)` against the app-wide `non_null`.
+always present: the response struct has no `skip_serializing_none`.
 
 ### On the dashboard
 
@@ -54,9 +56,9 @@ an `ErrorState` with retry.
 ### Key files
 
 - `frontend/src/pages/dashboard/MoversCard.tsx`
-- Backend: `GET /api/dashboard/movers` (perimeter, merge, comparison of the two latest price
-  snapshots per ticker) was written for the Java backend; its port to the Rust backend
-  (`backend-rs/`) is pending.
+- `backend-rs/src/accounts/movers.rs` — `GET /api/dashboard/movers`: perimeter, merge, comparison
+- `backend-rs/src/ledger/prices.rs` — `two_latest_prices` (one window-function query)
+- `backend-rs/tests/integration/accounts/movers.rs
 
 ## Technical choices
 
@@ -65,7 +67,7 @@ an `ErrorState` with retry.
 | Read `price_snapshot` only | No provider call on a dashboard render; the scheduler and price refreshes already write one row per ticker per day | Live quote vs previous close from Yahoo (network on every load, nothing for crypto) |
 | Per-ticker latest two days | Crypto is priced every day, listed shares only on refresh days; one global pair of dates would drop one side | Comparing every ticker on the same two calendar days |
 | 10-day lookback | A ticker no longer priced drops out instead of showing a month-old move | Unbounded "two latest rows ever" |
-| Stored logos only | `storedUrls` is one query; CoinGecko logos are a network call | Calling `CryptoLogoService` on render |
+| Stored logos only | `stored_urls` is one query; CoinGecko logos are a network call | Asking the crypto logo source on render |
 
 ## Gotchas / Pitfalls
 
@@ -78,9 +80,9 @@ an `ErrorState` with retry.
 
 ## Tests
 
-- `DashboardMoversServiceTest` — merge across accounts with shares, single-snapshot ticker
-  ignored, gainers/losers split and order, limit clamp, null dates, explicit nulls in JSON,
-  non-investment / hidden accounts excluded.
+- `tests/integration/accounts/movers.rs` — merge across accounts with shares, ISIN-keyed line,
+  single-snapshot and out-of-lookback tickers ignored, hidden account excluded, gainers/losers
+  split and order, stored vs crypto logos, limit clamp, explicit null dates, bad `limit` → 400.
 
 ## Links
 

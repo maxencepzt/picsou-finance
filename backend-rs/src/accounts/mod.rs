@@ -11,6 +11,7 @@ pub mod institution_logo;
 pub mod instrument_logo;
 pub mod jdecimal;
 pub mod meta;
+pub mod movers;
 pub mod ownership;
 pub mod positions;
 pub mod price_alias;
@@ -76,6 +77,7 @@ pub fn register(routes: &mut Routes) {
         .get("/api/accounts/{id}/ownership", ownership::get_ownership)
         .put("/api/accounts/{id}/ownership", ownership::replace_ownership)
         .get("/api/dashboard", dashboard::get_dashboard)
+        .get("/api/dashboard/movers", movers::get_movers)
         .get("/api/history", history::get_history)
         .get("/api/history/pnl", history::get_pnl)
         .get("/api/history/net-worth/intraday", history::get_intraday);

@@ -480,3 +480,193 @@ async fn goal_amounts_exceeding_upper_bound_are_rejected_with_422() {
         .await;
     assert_eq!(bad_target.status, 422, "{}", bad_target.text());
 }
+
+async fn trade(
+    f: &Fixture,
+    account: i64,
+    date: &str,
+    kind: picsou::ledger::model::TransactionType,
+    ticker: &str,
+    (qty, unit, fees): (&str, Option<&str>, Option<&str>),
+) {
+    let mut row = picsou::ledger::model::NewTransaction::new(
+        account,
+        super::support::day(date),
+        "Plan",
+        d("-300"),
+    );
+    row.tx_type = Some(kind);
+    row.ticker = Some(ticker.to_owned());
+    row.quantity = Some(d(qty));
+    row.price_per_unit = unit.map(d);
+    row.fees = fees.map(d);
+    picsou::ledger::transactions::insert(&f.app.state.db, &row, super::support::now())
+        .await
+        .unwrap();
+}
+
+async fn plan(f: &Fixture, account: i64, ticker: &str) -> i64 {
+    f.app
+        .state
+        .db
+        .execute_batch(&format!(
+            "INSERT INTO account_holding (account_id, ticker, name, quantity, created_at, updated_at) \
+             VALUES ({account}, '{ticker}', 'Fund', 4, now(), now())"
+        ))
+        .await
+        .unwrap();
+    let r = f
+        .goal(
+            json!({"name": "DCA", "type": "RECURRING_INVESTMENT", "monthlyAmount": 500,
+            "accountIds": [account], "allocations": [{"ticker": ticker, "monthlyAmount": 500}]}),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    r.json()["id"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn recurring_stats_count_the_plans_buys_of_the_last_twelve_months_at_todays_price() {
+    use picsou::ledger::model::TransactionType::{Buy, Sell};
+    let f = Fixture::new().await;
+    let pea = f.account(f.member, AccountType::Pea, "0").await;
+    let id = plan(&f, pea, "CW8.PA").await;
+    trade(
+        &f,
+        pea,
+        "2025-01-20",
+        Buy,
+        "CW8.PA",
+        ("1", Some("400"), None),
+    )
+    .await; // before the window
+    trade(
+        &f,
+        pea,
+        "2025-03-05",
+        Buy,
+        "CW8.PA",
+        ("1", Some("500"), Some("1")),
+    )
+    .await; // 501
+    trade(
+        &f,
+        pea,
+        "2025-04-05",
+        Buy,
+        "CW8.PA",
+        ("1", Some("520"), Some("-1")),
+    )
+    .await; // 521
+    trade(
+        &f,
+        pea,
+        "2025-04-20",
+        Buy,
+        "cw8.pa",
+        ("0.5", Some("530"), None),
+    )
+    .await; // 265
+    trade(&f, pea, "2025-05-10", Buy, "AAPL", ("1", Some("180"), None)).await; // not in the plan
+    trade(
+        &f,
+        pea,
+        "2025-06-01",
+        Sell,
+        "CW8.PA",
+        ("1", Some("550"), None),
+    )
+    .await;
+    trade(
+        &f,
+        pea,
+        "2025-07-01",
+        Buy,
+        "CW8.PA",
+        ("0", Some("550"), None),
+    )
+    .await;
+    trade(&f, pea, "2025-08-01", Buy, "CW8.PA", ("0.6", None, None)).await; // the booked 300
+    f.app
+        .state
+        .db
+        .execute_batch(
+            "INSERT INTO price_snapshot (ticker, date, price_eur) VALUES ('CW8.PA', '2026-01-14', 600)",
+        )
+        .await
+        .unwrap();
+
+    let r = f
+        .admin
+        .get(&format!("/api/goals/{id}/recurring-stats"))
+        .send()
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let body = r.json();
+    assert_eq!(body["from"], "2025-02-01");
+    assert_eq!(body["to"], "2026-01-15");
+    assert_eq!(body["purchases"], 4);
+    assert_eq!(body["monthsWithPurchase"], 3);
+    assert_eq!(body["monthsElapsed"], 12);
+    assert_eq!(d(&body["investedEur"].to_string()), d("1587"));
+    assert_eq!(d(&body["currentValueEur"].to_string()), d("1860"));
+    assert_eq!(d(&body["gainEur"].to_string()), d("273"));
+    assert_eq!(d(&body["gainPercent"].to_string()), d("17.20"));
+}
+
+#[tokio::test]
+async fn recurring_stats_weigh_the_share_leave_an_unpriced_value_null_and_guard_the_goal() {
+    use picsou::ledger::model::TransactionType::Buy;
+    let f = Fixture::new().await;
+    let (_, bob) = f.app.create_member("bob", "password-1234").await;
+    let pea = f.account(f.member, AccountType::Pea, "0").await;
+    f.app
+        .state
+        .db
+        .execute_batch(&format!(
+            "INSERT INTO account_ownership (account_id, member_id, share_percent, created_at, updated_at) \
+             VALUES ({pea}, {me}, 50, now(), now()), ({pea}, {bob}, 50, now(), now())",
+            me = f.member
+        ))
+        .await
+        .unwrap();
+    let id = plan(&f, pea, "ZZZ").await;
+    trade(&f, pea, "2026-01-05", Buy, "ZZZ", ("2", Some("100"), None)).await;
+
+    let body = f
+        .admin
+        .get(&format!("/api/goals/{id}/recurring-stats"))
+        .send()
+        .await
+        .json();
+    assert_eq!(
+        d(&body["investedEur"].to_string()),
+        d("100"),
+        "200 at a 50% share"
+    );
+    assert_eq!(body["purchases"], 1);
+    for key in ["currentValueEur", "gainEur", "gainPercent"] {
+        assert_eq!(
+            body.get(key),
+            Some(&Value::Null),
+            "{key} unknown without a price"
+        );
+    }
+
+    let livret = f.account(f.member, AccountType::Lep, "100").await;
+    let target = f.goal(target(&[livret], 1000, "2027-01-31")).await.json()["id"]
+        .as_i64()
+        .unwrap();
+    let r = f
+        .admin
+        .get(&format!("/api/goals/{target}/recurring-stats"))
+        .send()
+        .await;
+    assert_eq!(r.status, 400);
+    let other = f.app.login("bob", "password-1234").await;
+    let r = other
+        .get(&format!("/api/goals/{id}/recurring-stats"))
+        .send()
+        .await;
+    assert_eq!(r.status, 404);
+}
