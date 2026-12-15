@@ -1374,6 +1374,27 @@ answer `400` for a recurring plan: they count towards a deadline it does not hav
 
 ---
 
+#### `GET /api/goals/{id}/recurring-stats`
+
+- **Auth:** Required
+
+A recurring plan's `BUY` rows of its allocation tickers on its accounts, over the last 12 calendar
+months (the current one included) cut to the plan's start and end dates. Amounts are weighted by
+the member's ownership share; the value is the bought quantity at today's price. Every key is
+always present: `currentValueEur` and the gains are null when a bought ticker has no price, the
+gains also when nothing was bought.
+
+**Response `200` — `RecurringStatsResponse`:**
+```json
+{ "from": "2026-01-15", "to": "2026-11-03",
+  "investedEur": 1887.00, "purchases": 4, "monthsWithPurchase": 3, "monthsElapsed": 11,
+  "currentValueEur": 2200.00, "gainEur": 313.00, "gainPercent": 16.59 }
+```
+
+**Errors:** 400 for a savings target, 404 for another member's goal
+
+---
+
 ### 8. Bank Sync (Enable Banking) — `/api/sync`
 
 #### `GET /api/sync/institutions`

@@ -219,6 +219,7 @@ GET	/api/goals/{id}/history	GoalController	getHistory
 POST	/api/goals/{id}/history/extend	GoalController	extendHistory
 POST	/api/goals/{id}/history/extend/month	GoalController	extendHistoryByMonth
 GET	/api/goals/{id}/months	GoalController	getMonthlyEntries
+GET	/api/goals/{id}/recurring-stats	GoalController	recurringStats
 DELETE	/api/goals/{id}/months/{yearMonth}	GoalController	deleteMonthOverride
 PUT	/api/goals/{id}/months/{yearMonth}	GoalController	setMonthOverride
 DELETE	/api/goals/{id}/months/{yearMonth}/manual	GoalController	deleteManualContribution
