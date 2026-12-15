@@ -7,6 +7,7 @@ mod meria;
 pub mod model;
 mod okx;
 pub mod port;
+mod rewards;
 pub mod seams;
 pub mod service;
 mod store;

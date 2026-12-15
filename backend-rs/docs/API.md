@@ -1810,7 +1810,13 @@ rate limiting returns `429`.
 
 **Response `200` — `AccountResponse`** (updated with latest holdings).
 
-**Errors:** `422` when the sync fails. For OKX, the response `code` is `OKX_REGION_MISMATCH` for
+After a successful sync (here and on `POST /api/crypto/exchange`), Binance's staking and Earn
+rewards of the last 180 days are written as one budget-neutral `DIVIDEND` transaction per month
+and coin, listed by `GET /api/dividends/received` with `accountType: "CRYPTO"`. A failed reward
+read is only logged and never fails the sync.
+
+**Errors:** `422` when the sync fails; for Binance, a refusal whose body carries `msg` reads
+`Binance answered <status> for <path>: <msg> (code <code>)`. For OKX, the response `code` is `OKX_REGION_MISMATCH` for
 error `50119`, `OKX_NEGATIVE_BALANCE` for a negative trading balance (a liability), or
 `OKX_STAKING_RECEIPT_IN_EARN` for BETH or OKSOL held in Earn.
 

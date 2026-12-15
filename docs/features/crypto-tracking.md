@@ -1,6 +1,6 @@
 # Feature: Crypto Tracking
 
-> Last updated: 2026-11-24
+> Last updated: 2026-12-15
 
 ## Context
 
@@ -31,17 +31,19 @@ receive an `ExchangeCredentials` record with a redacted string representation.
 
 ### Binance adapter
 
-`BinanceAdapter` implements `CryptoExchangePort` with HMAC-SHA256 signed requests. It reads three lists and returns one `ExchangePosition` per (product, asset):
+`Binance` (`backend-rs/src/sync/exchanges/binance.rs`) implements `ExchangePort` with HMAC-SHA256 signed requests. It reads three lists and returns one `ExchangePosition` per (product, asset):
 
 - `GET /api/v3/account`: one `SPOT` position per asset with a non-zero balance (free + locked). This endpoint does not include Simple Earn.
 - `GET /sapi/v1/simple-earn/flexible/position`: flexible products as `LENDING`, from `totalAmount`.
 - `GET /sapi/v1/simple-earn/locked/position`: locked products as `STAKING`, from `amount`. Several locked positions in one coin (different durations) are summed into one line, since `crypto_exchange_position` is unique on (account, product, ticker).
 
-The Earn lists are paged (`current`, `size` = 100, the maximum) until `total` rows are read; a page without `total` fails the sync rather than stop at one page. Spot may also list flexible Earn as an `LD`-prefixed asset (`LDUSDT`); such a spot line is dropped only when the matching flexible position exists, so `LDO` (Lido) is kept. Binance reports no principal/interest split for them, so `principal` and `interest` stay null. All or nothing: a failed Earn call fails the sync instead of returning spot alone, which would write a balance short by the whole Earn amount into the daily snapshot. Until 2026-11, the adapter read spot only and undercounted any account with coins in Earn. The Funding wallet is still not read. The `testConnection()` method validates credentials before saving.
+The Earn lists are paged (`current`, `size` = 100, the maximum) until `total` rows are read; a page without `total` fails the sync rather than stop at one page. Spot may also list flexible Earn as an `LD`-prefixed asset (`LDUSDT`); such a spot line is dropped only when the matching flexible position exists, so `LDO` (Lido) is kept. Binance reports no principal/interest split for them, so `principal` and `interest` stay null. All or nothing: a failed Earn call fails the sync instead of returning spot alone, which would write a balance short by the whole Earn amount into the daily snapshot. Until 2026-11, the adapter read spot only and undercounted any account with coins in Earn. The Funding wallet is still not read. `test_connection` validates credentials before saving.
+
+When Binance refuses a request, its body names the reason (`{"code":-1102,"msg":"..."}`): the error reads `Binance answered <status> for <path>: <msg> (code <code>)` and reaches the user as the sync's `422` detail. Only `msg` and `code` are kept, never the signed query, and the API key or the signature is masked should Binance ever echo it. A refusal without such a body stays the generic "try again later".
 
 ### Exchange rewards (passive income)
 
-An exchange adapter may implement `CryptoExchangePort.fetchRewards(key, secret, since)`, which returns every yield credit (staking, Earn interest) since `since`; the default returns none. `BinanceAdapter` reads four histories, each in windows of 30 days because the flexible history refuses a longer range with `-6021 Query time range too large` (it did on 89 days, although its docs allow 3 months); windows stop 1 ms short of the next one, since Binance ranges include both ends, paged by 100:
+An exchange adapter may implement `ExchangePort::fetch_rewards(credentials, since)` (`backend-rs/src/sync/exchanges/port.rs`), which returns every yield credit (staking, Earn interest) since `since`; the default returns none. `Binance` reads four histories, each in windows of 30 days because the flexible history refuses a longer range with `-6021 Query time range too large` (it did on 89 days, although its docs allow 3 months); windows stop 1 ms short of the next one, since Binance ranges include both ends, paged by 100:
 
 - `GET /sapi/v1/simple-earn/flexible/history/rewardsRecord`, once with `type=BONUS` and once with `type=REALTIME` (the parameter is mandatory and flexible products pay both kinds), amount in `rewards`;
 - `GET /sapi/v1/simple-earn/locked/history/rewardsRecord`, amount in `amount`;
@@ -49,13 +51,13 @@ An exchange adapter may implement `CryptoExchangePort.fetchRewards(key, secret, 
 
 The distributions record (`/sapi/v1/asset/assetDividend`: airdrops, launchpool) is not read: Binance does not document which rewards it repeats, and counting a reward twice is worse than missing an airdrop.
 
-`ExchangeRewardSync` turns the credits into one row per month and asset: a budget-neutral `DIVIDEND` on the exchange account, `ticker` = the asset, `quantity` = the month's total, `amount` = the sum of each credit valued at its own day's price (`price_snapshot`, backfilled for the window first; a snapshot more than 7 days older than the credit counts as no price), dated on the month's last credit. The row is keyed `<exchange>-reward:<accountId>:<yyyy-MM>:<ASSET>` in `external_id` and upserted on that key, so it shows in the dividends and the Passive income page without ever counting twice.
+`backend-rs/src/sync/exchanges/rewards.rs` turns the credits into one row per month and asset: a budget-neutral `DIVIDEND` on the exchange account, `ticker` = the asset, `quantity` = the month's total, `amount` = the sum of each credit valued at its own day's price (`price_snapshot`, backfilled for the window first; a snapshot more than 7 days older than the credit counts as no price), dated on the month's last credit. The row is keyed `<exchange>-reward:<accountId>:<yyyy-MM>:<ASSET>` in `external_id` and upserted on that key, so it shows in the dividends and the Passive income page without ever counting twice.
 
 - **Window.** Each sync re-reads the last 180 days and rewrites only the months that window covers whole (the month it starts in is partly read). A missed sync catches up; older months are never touched. Rows before the window come from an earlier sync or from a manual import of the exchange's history export, which must use the same key to be taken over.
 - **A month with an unpriced credit is skipped**, keeping any existing row, rather than written short (a `WARN` names it).
 - **No new row under a cent.** A month worth less than 0.01 EUR adds no row (it would only list "0.00 EUR"); it is written once it grows past it. The history import left such dust out too.
 - **A month is never rewritten downward.** Rewards only add up, so a read below the stored quantity can only be short (a history kept less than 180 days, a reward kind not queried) and the stored row stays.
-- **Isolation.** `CryptoExchangeSyncService` runs it after the balance sync commits and only logs a failure: rewards never cost the user a balance update. The exchange calls run outside any transaction. The price backfill, then the price reads with the write, each run in a new transaction (`REQUIRES_NEW`): from an `afterCommit` callback the finished balance transaction is still bound to the thread, and database work outside a transaction of its own joins it and is never committed. That is how the first real sync lost the 614 prices it had backfilled and left every month unpriced. Binance's ETH staking history has also answered `-9000 Internal error` once; the next sync went through.
+- **Isolation.** `run_sync` (`service.rs`) runs it once the balance sync's transaction has committed and only logs a failure: rewards never cost the user a balance update. The exchange calls and the price reads run outside any transaction; the price backfill writes and commits on its own before the prices are read, and the upserts run in one transaction of their own. (The Java version once ran the backfill inside the finished balance transaction and lost the 614 prices it had backfilled.) Binance's ETH staking history has also answered `-9000 Internal error` once; the next sync went through.
 
 ### Kraken adapter
 
@@ -242,10 +244,11 @@ The on-chain adapters (EVM, Solana) validate the JSON-RPC envelope through `Json
 
 ### Key files
 
-- `CryptoExchangeSyncService.java` -- Exchange connection management, holding sync
+- `backend-rs/src/sync/exchanges/service.rs` -- Exchange connection management, holding sync
+- `backend-rs/src/sync/exchanges/rewards.rs` -- staking and Earn rewards as monthly `DIVIDEND` rows
 - `backend-rs/src/sync/wallets/` -- On-chain wallet management, balance sync
 - `backend-rs/src/crypto/encryption.rs` -- AES-256-GCM encrypt/decrypt for API secrets
-- `backend-rs/src/sync/exchanges/binance.rs` -- Binance REST API with HMAC-SHA256
+- `backend-rs/src/sync/exchanges/binance.rs` -- Binance REST API with HMAC-SHA256: spot, Simple Earn positions, reward histories
 - `backend-rs/src/sync/exchanges/meria.rs` -- Meria REST API, single `API-KEY` header, wallets + stakings + lendings
 - `backend-rs/src/sync/exchanges/okx.rs` -- OKX v5 signed reads and position aggregation
 - `frontend/src/components/sync/CryptoExchangeForm.tsx` -- shared credential form with OKX region guidance
@@ -370,6 +373,13 @@ Upsert Account (type=CRYPTO, no ticker)
 
 - `backend-rs/tests/integration/sync/exchanges.rs` covers credential validation, sync failures,
   unsupported exchanges, unpriced holdings and deleted accounts.
+- `backend-rs/tests/integration/sync/exchanges/binance.rs` (synthetic wiremock replies): Simple Earn
+  beside spot (paging, locked positions summed, the `LD` mirror dropped but `LDO` kept, signed Earn
+  requests), a page without `total` failing with no write, a refusal naming Binance's reason with the
+  key masked, rewards as monthly `DIVIDEND` rows (30-day windows, a boundary credit read once, BETH as
+  ETH, dust and unpriced months skipped, idempotent re-sync, a grown month rewritten and a short read
+  kept, served by `GET /api/dividends/received` as `CRYPTO` and out of the budget) and a failed reward
+  read leaving the balance sync successful.
 - `CryptoExchangePositionRepositoryTest` -- the delete-then-reinsert rewrite against the real `uq_crypto_exchange_position`, the exact quantities it leaves behind, a product no longer held disappearing, and — with a second seeded account — that the bulk delete filters by account rather than emptying the table
 - `MeriaAdapterTest` -- aggregation across wallets/stakings/lendings per currency, staking counted as `amount` with accrued interest **not** added on top, a contract with no reward fields at all, a reward above the quantity or below zero reported with no decomposition at all (and a merge with one such contract staying undecomposed), symbols upper-cased under a forced Turkish locale, zero/blank entries dropped; and the all-or-nothing contract: every endpoint × {401, 403, 404, 429, 500} throws, as do `success:false` on HTTP 200, a reactor-wrapped timeout and a non-JSON (Cloudflare) body — while `data: []` **and an empty body on a 2xx** both yield an empty list without throwing. Also pins that only an `API-KEY` header is sent (no `Authorization`, no `X-MBX-APIKEY`, no `signature` query), that the secret argument is ignored, and that no message or log line contains the API key
 - `MeriaAdapterWiringTest` -- Spring picks the production constructor with and without `app.meria.base-url` set, and the production client reads a staking payload larger than the framework's default buffer (served over a real socket — the `ExchangeFunction` fixtures decode with the stub's strategies and cannot see that configuration)

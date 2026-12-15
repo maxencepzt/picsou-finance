@@ -373,7 +373,10 @@ async fn run_sync(
     .await;
     match outcome {
         Ok(account) => match tx.commit().await {
-            Ok(()) => Ok(account),
+            Ok(()) => {
+                super::rewards::sync(state, adapter, exchange, credentials, account.id).await;
+                Ok(account)
+            }
             Err(e) => Err(fail(state, exchange, committed_id, e.into()).await),
         },
         Err(failure) => {

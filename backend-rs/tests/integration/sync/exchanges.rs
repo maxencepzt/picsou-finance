@@ -1,5 +1,6 @@
 //! Crypto exchanges: CryptoExchangeController over HTTP, exchanges stubbed with wiremock.
 
+mod binance;
 mod okx;
 
 use chrono::NaiveDate;
@@ -82,6 +83,7 @@ async fn meria_status_ok(server: &MockServer) {
     .await;
 }
 
+/// The spot account, beside Simple Earn position lists that hold nothing.
 async fn binance(server: &MockServer, response: ResponseTemplate) {
     Mock::given(method("GET"))
         .and(path("/api/v3/account"))
@@ -89,7 +91,31 @@ async fn binance(server: &MockServer, response: ResponseTemplate) {
         .respond_with(response)
         .mount(server)
         .await;
+    binance_earn_empty(server).await;
 }
+
+async fn binance_earn_empty(server: &MockServer) {
+    for endpoint in [FLEXIBLE_POSITIONS, LOCKED_POSITIONS] {
+        binance_path(server, endpoint, page(json!([]), 0)).await;
+    }
+}
+
+async fn binance_path(server: &MockServer, endpoint: &str, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path(endpoint))
+        .and(header("X-MBX-APIKEY", KEY))
+        .respond_with(response)
+        .mount(server)
+        .await;
+}
+
+/// One page of a Binance paged list.
+fn page(rows: Value, total: i64) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({"rows": rows, "total": total}))
+}
+
+const FLEXIBLE_POSITIONS: &str = "/sapi/v1/simple-earn/flexible/position";
+const LOCKED_POSITIONS: &str = "/sapi/v1/simple-earn/locked/position";
 
 fn balances(entries: Value) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({"balances": entries}))
@@ -636,6 +662,7 @@ async fn binance_sends_a_signed_timestamp_and_a_spot_only_account_has_no_breakdo
         ])))
         .mount(&server)
         .await;
+    binance_earn_empty(&server).await;
     let app = app_with(&server).await;
     price(&app, "BTC", "40000").await;
     let client = app.login_admin().await;
