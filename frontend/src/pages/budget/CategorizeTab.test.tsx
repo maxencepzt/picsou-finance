@@ -9,6 +9,7 @@ import type { AiJobStatus } from '@/types/api'
 const mocks = vi.hoisted(() => ({
   startAiMutate: vi.fn(),
   recategorizeMutate: vi.fn(),
+  categorizeMutate: vi.fn(),
   invalidateQueries: vi.fn(),
   toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }),
 }))
@@ -47,7 +48,7 @@ vi.mock('@/features/budget/hooks', () => ({
   useRecategorize: () => ({ mutate: mocks.recategorizeMutate, isPending: false }),
   useCategorizeAiStatus: () => ({ data: state.aiData }),
   useStartCategorizeAi: () => ({ mutate: mocks.startAiMutate, isPending: false }),
-  useCategorize: () => ({ mutate: vi.fn(), isPending: false }),
+  useCategorize: () => ({ mutate: mocks.categorizeMutate, isPending: false }),
   useMerchantLogoUrl: () => () => null,
 }))
 
@@ -94,6 +95,17 @@ describe('CategorizeTab — AI suggestions', () => {
     expect((screen.getByRole('combobox') as HTMLSelectElement).value).toBe('4')
     // The suggestion chip is rendered.
     expect(screen.getByText('budget.categorize.aiSuggested')).toBeInTheDocument()
+  })
+
+  it('leaves the refresh after an assignment to the hook', () => {
+    state.txs = [tx({ aiSuggestedCategoryId: 4 })]
+    mocks.categorizeMutate.mockImplementation((_vars, opts?: { onSuccess?: () => void }) => opts?.onSuccess?.())
+    render(<CategorizeTab />)
+
+    fireEvent.click(screen.getByText('budget.categorize.assign'))
+    expect(mocks.categorizeMutate).toHaveBeenCalledTimes(1)
+    // A second invalidation here would restart the requests the hook already refreshed.
+    expect(mocks.invalidateQueries).not.toHaveBeenCalled()
   })
 
   it('does not preselect or show a chip when there is no suggestion', () => {

@@ -2,7 +2,6 @@ import { useState, useRef, type ReactNode } from 'react'
 import { toast } from 'sonner'
 import { useParams, useNavigate, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
-import { useQueryClient } from '@tanstack/react-query'
 import {
   useAccount, useAccountHistory, useHoldingsWithLivePrices, useAccountPositions,
   useAccountTransactions, useAddTransaction, useDeleteTransaction,
@@ -176,7 +175,6 @@ export function AccountDetailPage() {
   const { data: categories } = useCategories()
   const categorizeMutation = useCategorize()
   const logoUrlFor = useMerchantLogoUrl()
-  const qc = useQueryClient()
 
   const [showHistory, setShowHistory] = useState(false)
   const [showAddTx, setShowAddTx] = useState(false)
@@ -226,14 +224,8 @@ export function AccountDetailPage() {
   }
 
   function handleCategorize(txId: number, categoryId: number) {
-    categorizeMutation.mutate(
-      { id: txId, data: { categoryId, createRule: false } },
-      {
-        // The hook's own onSuccess already invalidates ['budget'] and ['dashboard'].
-        // Additionally refresh the account transaction list so the new category shows.
-        onSuccess: () => qc.invalidateQueries({ queryKey: ['accounts', accountId, 'transactions'] }),
-      },
-    )
+    // The hook refreshes the budget, the dashboard and every account's transactions.
+    categorizeMutation.mutate({ id: txId, data: { categoryId, createRule: false } })
   }
 
   const backButton = (

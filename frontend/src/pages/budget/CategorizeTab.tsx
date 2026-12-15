@@ -68,7 +68,6 @@ function InboxRow({ tx, categories }: {
 }) {
   const { t } = useTranslation()
   const categorize = useCategorize()
-  const qc = useQueryClient()
   const logoUrlFor = useMerchantLogoUrl()
   const isMobile = useIsMobile()
 
@@ -101,7 +100,6 @@ function InboxRow({ tx, categories }: {
         onSuccess: () => {
           setRulePickerOpen(false)
           setRulePayload(null)
-          void qc.invalidateQueries({ queryKey: ['budget', 'rules'] })
         },
       }
     )

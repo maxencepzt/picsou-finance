@@ -111,12 +111,14 @@ const transactionsListProps = vi.hoisted(() => ({
   last: null as {
     accountProvider?: string | null
     logoUrlFor?: (brandId: number | null | undefined) => string | null
+    onCategorize?: (txId: number, categoryId: number) => void
   } | null,
 }))
 vi.mock('@/components/shared/TransactionsList', () => ({
   TransactionsList: (props: {
     accountProvider?: string | null
     logoUrlFor?: (brandId: number | null | undefined) => string | null
+    onCategorize?: (txId: number, categoryId: number) => void
   }) => {
     transactionsListProps.last = props
     return null
@@ -331,6 +333,24 @@ describe('AccountDetailPage PER balance', () => {
     expect(hooks.useMerchantLogoUrl).toHaveBeenCalledTimes(1)
     expect(transactionsListProps.last?.logoUrlFor).toBe(logoUrlFor)
     expect(transactionsListProps.last?.logoUrlFor?.(17)).toBe('/api/merchants/17/logo')
+  })
+
+  it('leaves the refresh after categorizing to the hook', () => {
+    const categorize = mutation()
+    hooks.useCategorize.mockReturnValue(categorize)
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={['/accounts/42']}>
+          <Routes>
+            <Route path="/accounts/:id" element={<AccountDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    transactionsListProps.last?.onCategorize?.(7, 3)
+    // No caller-side onSuccess: the hook already invalidates the transactions.
+    expect(categorize.mutate.mock.calls).toEqual([[{ id: 7, data: { categoryId: 3, createRule: false } }]])
   })
 })
 
