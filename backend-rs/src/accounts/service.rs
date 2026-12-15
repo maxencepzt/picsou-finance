@@ -63,6 +63,9 @@ pub struct AccountRequest {
     pub opened_at: Option<NaiveDate>,
     /// The ISIN of the single fund the account holds: missing keeps it, blank clears it.
     pub tracked_isin: Option<String>,
+    /// A PEA's contribution ceiling. Missing or null keeps the stored value, like openedAt: the
+    /// MCP tools never send it.
+    pub deposit_ceiling: Option<Decimal>,
 }
 
 impl ValidateAt for AccountRequest {
@@ -106,7 +109,9 @@ impl ValidateAt for AccountRequest {
         }
         check
             .decimal_min("currentBalance", self.current_balance, "0", true)
-            .past_or_present("openedAt", self.opened_at);
+            .past_or_present("openedAt", self.opened_at)
+            .decimal_min("depositCeiling", self.deposit_ceiling, "0", false)
+            .digits("depositCeiling", self.deposit_ceiling, 18, 2);
     }
 }
 
@@ -410,9 +415,11 @@ pub async fn create(
     new.logo_url = logo_url;
     new.opened_at = req.opened_at;
     let mut account = accounts::insert(&mut tx, &new, state.clock.now()).await?;
-    // NewAccount leaves the tracked fund unset: a requested one is written onto the new row.
-    if let Some(isin) = req.tracked_isin() {
-        account.tracked_isin = Some(isin);
+    // NewAccount leaves the tracked fund and the deposit ceiling unset: requested ones are
+    // written onto the new row.
+    if req.tracked_isin.is_some() || req.deposit_ceiling.is_some() {
+        account.tracked_isin = req.tracked_isin();
+        account.deposit_ceiling = req.deposit_ceiling;
         account = accounts::update(&mut tx, &account, state.clock.now()).await?;
     }
     // Java answers with the entity it just saved: the balance keeps the scale it was sent with.
@@ -549,6 +556,10 @@ pub async fn update(
     );
     if req.opened_at.is_some() {
         account.opened_at = req.opened_at;
+    }
+    // Same "null keeps it" rule as openedAt: only the edit form knows about this field.
+    if req.deposit_ceiling.is_some() {
+        account.deposit_ceiling = req.deposit_ceiling;
     }
     let previous_isin = account.tracked_isin.clone();
     // A request without the field keeps the tracked fund; a blank one clears it.

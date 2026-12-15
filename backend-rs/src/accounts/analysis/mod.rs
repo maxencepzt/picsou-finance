@@ -1,11 +1,14 @@
 //! AnalysisController: how the portfolio is built rather than what it is worth (pyramid,
-//! diversification, projection, allocation targets, expense estimate, profile refresh).
+//! diversification, projection and its risk fan, performance, benchmark, fees, allocation
+//! targets, expense estimate, profile refresh).
 
 pub mod diversification;
 pub mod expenses;
 pub mod inflow;
 pub mod java_hash;
 pub mod math;
+pub mod monte_carlo;
+pub mod performance;
 pub mod profiles;
 pub mod projection;
 pub mod property;
@@ -31,6 +34,10 @@ pub fn register(routes: &mut Routes) {
         .get("/api/analysis/pyramid", pyramid_handler)
         .get("/api/analysis/diversification", diversification_handler)
         .get("/api/analysis/projection", projection_handler)
+        .get("/api/analysis/projection/risk", risk_handler)
+        .get("/api/analysis/performance", performance_handler)
+        .get("/api/analysis/benchmark", benchmark_handler)
+        .get("/api/analysis/fees", fees_handler)
         .get("/api/analysis/allocation-targets", targets::get)
         .put("/api/analysis/allocation-targets", targets::replace)
         .get(
@@ -72,14 +79,72 @@ async fn diversification_handler(
     ))
 }
 
-/// @RequestParam(defaultValue = "20") int years: empty means the default, junk is a 400.
-fn years_param(query: &HashMap<String, String>) -> AppResult<i64> {
-    match query.get("years").map(String::as_str) {
-        None | Some("") => Ok(20),
-        Some(raw) => raw.trim().parse::<i32>().map(i64::from).map_err(|_| {
-            AppError::BadRequest(format!("Failed to convert 'years' with value: '{raw}'"))
+/// @RequestParam(defaultValue = ...) int name: empty means the default, junk is a 400.
+fn int_param(query: &HashMap<String, String>, name: &str, default: i32) -> AppResult<i32> {
+    match query.get(name).map(String::as_str) {
+        None | Some("") => Ok(default),
+        Some(raw) => raw.trim().parse::<i32>().map_err(|_| {
+            AppError::BadRequest(format!("Failed to convert '{name}' with value: '{raw}'"))
         }),
     }
+}
+
+fn years_param(query: &HashMap<String, String>) -> AppResult<i64> {
+    int_param(query, "years", 20).map(i64::from)
+}
+
+async fn risk_handler(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(query): Query<HashMap<String, String>>,
+) -> AppResult<axum::Json<projection::RiskOutlookResponse>> {
+    let years = years_param(&query)?;
+    let today = state.clock.today();
+    let mut conn = state.db.pool_handle();
+    let pyramid = pyramid::pyramid(&mut conn, &*state.ledger.prices, auth.member_id, today).await?;
+    Ok(axum::Json(
+        projection::risk_outlook(&mut conn, &pyramid, auth.member_id, years, today).await?,
+    ))
+}
+
+async fn performance_handler(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(query): Query<HashMap<String, String>>,
+) -> AppResult<axum::Json<performance::PerformanceResponse>> {
+    let months = int_param(&query, "months", 12)?;
+    Ok(axum::Json(
+        performance::performance(&state, auth.member_id, months).await?,
+    ))
+}
+
+/// Prices are global, not member data; the key is a whitelist, so no request names a ticker.
+async fn benchmark_handler(
+    State(state): State<AppState>,
+    _auth: Auth,
+    Query(query): Query<HashMap<String, String>>,
+) -> AppResult<axum::Json<performance::BenchmarkResponse>> {
+    let key = match query.get("key").map(String::as_str) {
+        None | Some("") => performance::BenchmarkKey::MsciWorld,
+        Some(raw) => performance::BenchmarkKey::parse(raw.trim()).ok_or_else(|| {
+            AppError::BadRequest(format!("Failed to convert 'key' with value: '{raw}'"))
+        })?,
+    };
+    let months = int_param(&query, "months", 12)?;
+    Ok(axum::Json(
+        performance::benchmark(&state, key, months).await?,
+    ))
+}
+
+async fn fees_handler(
+    State(state): State<AppState>,
+    auth: Auth,
+    Query(query): Query<HashMap<String, String>>,
+) -> AppResult<axum::Json<performance::FeesResponse>> {
+    let months = int_param(&query, "months", 12)?;
+    Ok(axum::Json(
+        performance::fees(&state, auth.member_id, months).await?,
+    ))
 }
 
 async fn projection_handler(

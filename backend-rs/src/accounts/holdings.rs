@@ -65,6 +65,9 @@ pub struct HoldingResponse {
     pub price_as_of: Option<NaiveDate>,
     pub price_stale: bool,
     pub provider_wealth_tier: Option<WealthTier>,
+    /// The day of the first recorded BUY of this ticker on this account, or None when the account
+    /// carries no purchase history (a sync that reads positions only): the P&L is measured since.
+    pub first_buy_date: Option<NaiveDate>,
 }
 
 /// HoldingRequest.
@@ -101,9 +104,10 @@ pub async fn holdings_of(
     let lines = by_price_desc(&mut *conn, account.id).await?;
     let quotes = valuation::quotes_for(prices, account, &lines, today).await;
     let logos = logos_for(&mut *conn, crypto_logos, account, &lines).await?;
+    let first_buys = first_buy_dates(&mut *conn, &[account.id]).await?;
     Ok(lines
         .iter()
-        .map(|h| to_response(account, h, &quotes, &logos))
+        .map(|h| to_response(account, h, &quotes, &logos, &first_buys))
         .collect())
 }
 
@@ -143,6 +147,7 @@ pub async fn owned_holdings_batch(
     }
 
     let lines_by_account = by_price_desc_for_accounts(&mut *conn, &unique_ids).await?;
+    let first_buys = first_buy_dates(&mut *conn, &unique_ids).await?;
 
     let mut non_crypto_isins = BTreeSet::new();
     let mut non_crypto_tickers = BTreeSet::new();
@@ -255,7 +260,7 @@ pub async fn owned_holdings_batch(
             account.id,
             lines
                 .iter()
-                .map(|h| to_response(account, h, quotes, logos))
+                .map(|h| to_response(account, h, quotes, logos, &first_buys))
                 .collect(),
         );
     }
@@ -301,6 +306,26 @@ async fn by_price_desc_for_accounts(
         sort_by_price_desc(lines);
     }
     Ok(grouped)
+}
+
+/// findFirstBuyDatesByAccountId over several accounts: the day of the first BUY of each ticker,
+/// keyed by account and ticker as booked.
+async fn first_buy_dates(
+    db: impl DbExec<'_>,
+    account_ids: &[i64],
+) -> sqlx::Result<HashMap<(i64, String), NaiveDate>> {
+    let rows: Vec<(i64, String, NaiveDate)> = db::query_as(
+        "SELECT account_id, ticker, MIN(date) FROM \"transaction\" \
+         WHERE account_id = ANY($1) AND tx_type = 'BUY' AND ticker IS NOT NULL \
+         GROUP BY account_id, ticker",
+    )
+    .bind(account_ids)
+    .fetch_all(db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(account, ticker, date)| ((account, ticker), date))
+        .collect())
 }
 
 fn sort_by_price_desc(rows: &mut [AccountHolding]) {
@@ -360,6 +385,7 @@ fn to_response(
     holding: &AccountHolding,
     quotes: &HashMap<String, Quote>,
     logos: &HashMap<String, LogoUrls>,
+    first_buys: &HashMap<(i64, String), NaiveDate>,
 ) -> HoldingResponse {
     let valued = valuation::value_holding(account, holding, quotes);
     let logo = (!java_is_blank(&holding.ticker))
@@ -385,6 +411,9 @@ fn to_response(
         price_as_of: valued.price_as_of,
         price_stale: valued.price_stale,
         provider_wealth_tier: holding.provider_wealth_tier,
+        first_buy_date: first_buys
+            .get(&(account.id, holding.ticker.clone()))
+            .copied(),
     }
 }
 
@@ -479,7 +508,14 @@ async fn update(
     let quotes = valuation::quotes_for(&*state.ledger.prices, &account, lines, today).await;
     let mut conn = state.db.pool_handle();
     let logos = logos_for(&mut conn, &*state.accounts.crypto_logos, &account, lines).await?;
-    Ok(axum::Json(to_response(&account, &saved, &quotes, &logos)))
+    let first_buys = first_buy_dates(&mut conn, &[account.id]).await?;
+    Ok(axum::Json(to_response(
+        &account,
+        &saved,
+        &quotes,
+        &logos,
+        &first_buys,
+    )))
 }
 
 async fn remove(

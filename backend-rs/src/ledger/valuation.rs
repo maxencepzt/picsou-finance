@@ -1107,6 +1107,7 @@ mod tests {
             parent_account_id: None,
             hidden: false,
             tracked_isin: None,
+            deposit_ceiling: None,
             created_at: now,
             updated_at: now,
         };

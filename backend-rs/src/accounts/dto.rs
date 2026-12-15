@@ -76,9 +76,24 @@ pub struct AccountResponse {
     /// The viewer pinned the account to their dashboard; omitted when false.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dashboard_pinned: bool,
+    /// A PEA's stated contribution ceiling; omitted when unset (the UI applies the legal default).
+    #[serde(with = "jdecimal::option")]
+    pub deposit_ceiling: Option<Decimal>,
+    /// Cost basis in EUR, reported for a PEA only: its contribution ceiling is measured against it.
+    #[serde(with = "jdecimal::option")]
+    pub invested_eur: Option<Decimal>,
 }
 
 impl AccountResponse {
+    /// AccountResponse.from: the row and its valuation, nothing embedded yet.
+    pub fn from_valuation(a: &Account, valued: &valuation::Valuation) -> Self {
+        let mut response = Self::from_account(a, valued.live_eur);
+        if a.account_type == AccountType::Pea {
+            response.invested_eur = Some(valued.invested_eur);
+        }
+        response
+    }
+
     /// AccountResponse.from: the row and its live EUR value, nothing embedded yet.
     pub fn from_account(a: &Account, balance_eur: Decimal) -> Self {
         Self {
@@ -119,6 +134,8 @@ impl AccountResponse {
             is_insurer_contract: crate::ledger::providers::is_insurer_contract(a),
             can_take_over: a.can_be_taken_over(),
             dashboard_pinned: false,
+            deposit_ceiling: a.deposit_ceiling,
+            invested_eur: None,
         }
     }
 
@@ -710,8 +727,8 @@ pub async fn to_response(
     viewer_id: Option<i64>,
     today: NaiveDate,
 ) -> AppResult<AccountResponse> {
-    let balance_eur = valuation::live_balance_eur(&mut *conn, prices, account, today).await?;
-    let mut response = AccountResponse::from_account(account, balance_eur);
+    let valued = valuation::valuation(&mut *conn, prices, account, today).await?;
+    let mut response = AccountResponse::from_valuation(account, &valued);
     response.share_percent = share_percent.filter(|s| *s != FULL_SHARE);
     response.is_owner = viewer_id.map(|viewer| viewer == account.member_id);
     if response.is_owner == Some(false)
@@ -810,10 +827,8 @@ pub async fn to_responses_batch(
 
     let mut out = HashMap::with_capacity(unique.len());
     for account in &unique {
-        let balance_eur = valuation::valuation_from_batch(prices, account, batch, today)
-            .await
-            .live_eur;
-        let mut response = AccountResponse::from_account(account, balance_eur);
+        let valued = valuation::valuation_from_batch(prices, account, batch, today).await;
+        let mut response = AccountResponse::from_valuation(account, &valued);
         match account.account_type {
             AccountType::RealEstate => {
                 if let Some(meta) = real_estate.get(&account.id) {

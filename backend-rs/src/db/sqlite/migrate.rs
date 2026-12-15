@@ -48,6 +48,10 @@ const V17_PREMIERE_BRIQUE_SIDECAR_SESSION: &str =
 
 const V18_LAST_SUCCESSFUL_SIDECAR_SYNC: &str =
     include_str!("migrations/V18__last_successful_sidecar_sync.sql");
+/// Fork-only migrations keep the version of their PostgreSQL twin (V1000 and up), clear of
+/// upstream's numbering.
+const V1000_ACCOUNT_DEPOSIT_CEILING: &str =
+    include_str!("migrations/V1000__account_deposit_ceiling.sql");
 
 /// Metadata table tracking applied SQLite schema migrations.
 pub const HISTORY_TABLE: &str = "picsou_sqlite_migrations";
@@ -238,6 +242,13 @@ pub fn migrations() -> Vec<SqliteMigration> {
             description: "last successful sidecar sync",
             sql: V18_LAST_SUCCESSFUL_SIDECAR_SYNC,
             checksum: sha256_checksum(V18_LAST_SUCCESSFUL_SIDECAR_SYNC),
+            mode: MigrationMode::Transactional,
+        },
+        SqliteMigration {
+            version: "1000",
+            description: "account deposit ceiling",
+            sql: V1000_ACCOUNT_DEPOSIT_CEILING,
+            checksum: sha256_checksum(V1000_ACCOUNT_DEPOSIT_CEILING),
             mode: MigrationMode::Transactional,
         },
     ]
@@ -654,6 +665,7 @@ mod tests {
                 .collect::<Result<_, _>>()?;
             let mut expected_versions = builtin_versions.clone();
             expected_versions.push("99".to_owned());
+            expected_versions.sort_by_key(|v| v.parse::<u32>().expect("numeric version"));
             assert_eq!(versions, expected_versions);
 
             // Existing data and foreign-key integrity are preserved.
@@ -1031,10 +1043,15 @@ mod tests {
     fn v10_accepts_crowdfunding_and_keeps_the_accounts_their_children_and_indexes() {
         let db = SqliteDb::open_in_memory().expect("open in-memory SQLite");
         let all = migrations();
-        let before_v10: Vec<SqliteMigration> =
-            all.iter().filter(|m| m.version != "10").cloned().collect();
+        // The fork's V1000 adds an account column V10's rebuild would drop: it runs after V10, as
+        // the list order applies it.
+        let before_v10: Vec<SqliteMigration> = all
+            .iter()
+            .filter(|m| m.version != "10" && m.version != "1000")
+            .cloned()
+            .collect();
         db.with_conn(|conn| {
-            assert_eq!(migrate_with(conn, &before_v10)?, all.len() - 1);
+            assert_eq!(migrate_with(conn, &before_v10)?, all.len() - 2);
             conn.execute_batch(
                 "INSERT INTO family_member (id, display_name, is_managed) VALUES (1, 'Bob', 0);
                  INSERT INTO account (id, member_id, name, type, current_balance) VALUES (1, 1, 'Main', 'CHECKING', '12.34');
@@ -1047,7 +1064,7 @@ mod tests {
             );
             assert!(refused.is_err(), "the old CHECK refuses the new type");
 
-            assert_eq!(migrate_with(conn, &all)?, 1);
+            assert_eq!(migrate_with(conn, &all)?, 2);
 
             let fk_on: i64 = conn.pragma_query_value(None, "foreign_keys", |r| r.get(0))?;
             assert_eq!(fk_on, 1);

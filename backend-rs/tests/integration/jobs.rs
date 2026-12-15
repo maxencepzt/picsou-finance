@@ -799,6 +799,65 @@ async fn refresh_prices_separates_crypto_from_equities_and_records_snapshots() {
 }
 
 #[tokio::test]
+async fn refresh_prices_records_the_benchmarks_alongside_held_tickers() {
+    let yahoo = MockServer::start().await;
+    for (ticker, price) in [
+        ("AAPL", 200.0),
+        ("IWDA.AS", 101.5),
+        ("SXR8.DE", 600.0),
+        ("C40.PA", 130.0),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v8/finance/chart/{ticker}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "chart": {"result": [{"meta": {"currency": "EUR", "regularMarketPrice": price}}]}
+            })))
+            .mount(&yahoo)
+            .await;
+    }
+    let app = TestApp::builder()
+        .with_admin()
+        .env("YAHOO_FINANCE_BASE_URL", yahoo.uri())
+        .spawn()
+        .await;
+    let snapshots = |app: &TestApp| {
+        let db = app.state.db.clone();
+        async move {
+            picsou::db::query_scalar::<String>("SELECT ticker FROM price_snapshot ORDER BY ticker")
+                .fetch_all(&db)
+                .await
+                .unwrap()
+        }
+    };
+    // An empty instance has no performance to compare: nothing is fetched.
+    scheduler::refresh_prices(&app.state).await.unwrap();
+    assert!(snapshots(&app).await.is_empty());
+
+    let member = admin_member_id(&app).await;
+    let now = app.state.clock.now();
+    let pea = accounts::insert(
+        &app.state.db,
+        &NewAccount::new(member, "PEA", AccountType::Pea),
+        now,
+    )
+    .await
+    .unwrap();
+    picsou::db::query(
+        "INSERT INTO account_holding (account_id, ticker, quantity, created_at, updated_at) VALUES ($1, 'AAPL', 2, $2, $2)",
+    )
+    .bind(pea.id)
+    .bind(now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    scheduler::refresh_prices(&app.state).await.unwrap();
+    assert_eq!(
+        snapshots(&app).await,
+        ["AAPL", "C40.PA", "IWDA.AS", "SXR8.DE"]
+    );
+}
+
+#[tokio::test]
 async fn refresh_dividend_history_skips_crypto_without_isin_and_refreshes_stocks() {
     let yahoo = MockServer::start().await;
     Mock::given(method("GET"))

@@ -652,7 +652,8 @@ fn mark_retryable_if_empty(req: &mut Requisition, data: &[AccountData], operatio
     true
 }
 
-async fn detect_recurring(state: &AppState, member_id: i64) {
+/// After an import commits; a failure is logged, never fails the sync (the BPCE syncs too).
+pub(crate) async fn detect_recurring(state: &AppState, member_id: i64) {
     let detection = &state.sync.enable_banking.recurring;
     if let Err(e) = detection
         .detect(state, member_id, state.clock.today())

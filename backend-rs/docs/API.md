@@ -416,6 +416,51 @@ Errors redirect with `ssoError={CODE}` to the page the flow came from: `/login` 
 
 ---
 
+#### `GET /api/dashboard/movers`
+
+- **Auth:** Required
+- **Query:** `limit` (int, default 5, clamped to 1–10, per list)
+
+Day-over-day moves of the held securities of the member's visible investment and employee-savings
+accounts, from each line's two newest `price_snapshot` rows of the last 10 days (keyed by ISIN for
+a line with one, else by ticker). Quantities merge across accounts at the member's share. Reads
+stored prices and stored logos only. Every key is always present; both dates are null when nothing
+has two snapshots.
+
+**Response `200` — `MoversResponse`:**
+```json
+{
+  "date": "2026-11-03", "previousDate": "2026-11-02",
+  "gainers": [{ "ticker": "AAPL", "name": "Apple", "logoUrl": "/api/instrument-logos/AAPL?v=1",
+                "priceEur": 190.10, "previousPriceEur": 185.00, "changePercent": 2.76,
+                "valueEur": 3802.00, "valueChangeEur": 102.00 }],
+  "losers": []
+}
+```
+
+---
+
+#### `GET /api/spending/by-merchant`
+
+- **Auth:** Required
+- **Query:** `period` (`CYCLE` default, or `YTD`), `anchor` (ISO date, default today), `limit`
+  (int, default 10, clamped to 1–25)
+
+The expenses of `/api/spending/by-category` (same window and exclusions: hidden accounts,
+budget-neutral rows, transfer categories, credits) grouped by merchant: `brand:<id>` for a matched
+brand, else `label:<match key>` of the merchant label or the cleaned counterparty / description.
+`total` covers every expense, listed or not; `share` is a percentage of it (0–100). `logoUrl` is
+the brand logo proxy only when the member enabled logo fetching, else null.
+
+**Response `200` — `MerchantSpendingResponse`:**
+```json
+{ "from": "2026-10-25", "to": "2026-11-24", "total": 1834.20,
+  "merchants": [{ "key": "brand:12", "label": "Carrefour", "logoUrl": null,
+                  "amount": 412.30, "count": 7, "share": 22.48 }] }
+```
+
+---
+
 ### 3. Accounts — `/api/accounts`
 
 #### `GET /api/accounts`
@@ -455,6 +500,11 @@ that already carries one; see [the feature notes](../../docs/features/bank-logos
 **not** `createdAt`, which dates the Picsou row: a PEA opened in 2014 and typed in last month has
 a decade between the two, and the five-year tax clock runs from the former.
 
+`depositCeiling` is a PEA's contribution ceiling as the member states it, omitted when unset (the
+frontend then applies the legal default, 150 000 €). `investedEur` is the account's cost basis in
+EUR, the same figure as `investedAmount` in the history, sent for a `PEA` only: its ceiling gauge
+measures contributions against it. Both are fork-only.
+
 ---
 
 #### `GET /api/accounts/{id}`
@@ -484,6 +534,7 @@ a decade between the two, and the five-year tax clock runs from the former.
 | `ticker` | `string` | max 20 | Ticker for price lookup (optional) |
 | `logoKey` | `string` | `^[a-z0-9-]{1,32}$` | Bundled frontend logo to show, e.g. `"ledger"` (optional). Honoured only on a `CRYPTO` account that already stores a key, i.e. an on-chain wallet — ignored on `POST` and on any other account, so a key can be swapped but never attached. Omitting it on `PUT` keeps the stored value: it is never cleared by a client that doesn't know about it |
 | `openedAt` | `string` | @PastOrPresent, ISO-8601 date | When the wrapper was opened (optional). Relevant to the types whose taxation turns on the plan's age — a PEA at five years, an assurance-vie at eight. **Omitting it on `PUT` keeps the stored value**, for the same reason as `logoKey`: the MCP `update_account` tool has no such parameter, and treating null as "clear" would erase the date on any unrelated update. It can therefore be changed but not blanked |
+| `depositCeiling` | `number` | > 0, at most 18 integer digits and 2 decimals | A PEA's contribution ceiling (optional). **Omitting it, or null, on `PUT` keeps the stored value**, like `openedAt` |
 
 **Response `201` — `AccountResponse`.**
 
@@ -604,10 +655,15 @@ shared) can be ordered; preferences never leak from one viewer to another.
     "pnlPercent": 20.00,
     "priceUpdatedAt": "2026-07-20T10:00:00Z",
     "priceAsOf": "2026-07-20",
-    "priceStale": false
+    "priceStale": false,
+    "firstBuyDate": "2024-11-20"
   }
 ]
 ```
+
+`firstBuyDate` is the day of the first recorded `BUY` of the line's ticker on the account, omitted
+when the account carries no purchase history (a sync that reads positions only); the P&L
+percentage runs since then. `GET /api/accounts/holdings?accountIds=` sends it too.
 
 `currentPrice` is expressed in `quoteCurrency`. `averageBuyIn`,
 `currentValueEur`, `costBasisEur` and `pnlEur` are EUR-denominated.
@@ -1111,6 +1167,80 @@ yearly.
 under the reference scenario only. `targetPercent` is null for `SAFETY_NET`, which is measured in
 euros against an absolute target rather than as a share.
 
+#### `GET /api/analysis/projection/risk?years={n}`
+
+The same base and plans as the projection, drawn over 4 000 random futures (Monte-Carlo, fixed
+seed, so the same portfolio gives the same answer on every load). `years` is clamped to 1–40
+(default 20); junk is a `400`. Equities and crypto take log-normal monthly returns around their
+rate (volatility 16 % and 60 %, correlation 0.4); the cushion compounds steadily. Falls are
+measured on market returns, flows excluded. A negative stated rate on a risky plan is read as 0 %,
+as on the reference curve. Details: `docs/features/goal-recurring-investment.md`.
+
+**Response `200`:**
+```json
+{
+  "baseValueEur": 56000.00, "years": 15, "paths": 4000,
+  "points": [{ "date": "2026-01-31", "p10Eur": 56000.00, "p25Eur": 56000.00, "p50Eur": 56000.00,
+               "p75Eur": 56000.00, "p90Eur": 56000.00, "contributedEur": 56000.00 }],
+  "summary": { "p5Eur": 98000.12, "belowContributedPercent": 3.1, "drawdownPercent": 71.4,
+               "drawdownThresholdPercent": 20.0, "medianWorstDrawdownPercent": 27.9 },
+  "assumptions": [{ "tier": "SAFETY_NET", "expectedPercent": 2.0, "volatilityPercent": 0.0 },
+                  { "tier": "EQUITY", "expectedPercent": 7.5, "volatilityPercent": 16.0 },
+                  { "tier": "CRYPTO", "expectedPercent": 7.5, "volatilityPercent": 60.0 }]
+}
+```
+
+#### `GET /api/analysis/performance?months={n}`
+
+Time-weighted (TWR) and money-weighted (XIRR) return of the member's non-hidden investment
+accounts (`AssetClass` `INVESTMENT`, pockets excluded), at their ownership share. `months` ∈
+`3, 6, 12, 36, 60, 0` (0 = all history, default 12); anything else is `400`. Formulas and null
+rules: `docs/features/investment-performance.md`. Null fields are **sent as `null`**, not omitted.
+
+**Response `200`:**
+```json
+{
+  "from": "2025-11-03", "to": "2026-11-03",
+  "valueEur": 123456.78, "investedEur": 100000.00,
+  "twrPercent": 8.42, "annualizedPercent": 8.1, "xirrPercent": 7.9, "volatilityPercent": 12.3,
+  "maxDrawdownPercent": -9.8, "maxDrawdownFrom": "2026-03-02", "maxDrawdownTo": "2026-04-07",
+  "points": [{ "date": "2025-11-03", "valueEur": 110000.00, "investedEur": 95000.00, "index": 100.0 }]
+}
+```
+
+#### `GET /api/analysis/benchmark?key={key}&months={n}`
+
+Daily EUR closes of a benchmark ETF: `MSCI_WORLD` (`IWDA.AS`), `SP500` (`SXR8.DE`), `CAC40`
+(`C40.PA`); any other key is `400`, default `MSCI_WORLD`. **Read-only**: it returns whatever
+`price_snapshot` holds for the ticker over the window (`months=0`: every cached day), oldest
+first, and `points` is `[]` until the price jobs have filled it — the startup backfill records 5
+years and the hourly price refresh adds a row each day, both only once the instance holds
+something.
+
+**Response `200`:**
+```json
+{ "key": "MSCI_WORLD", "ticker": "IWDA.AS", "label": "MSCI World",
+  "points": [{ "date": "2025-11-03", "priceEur": 98.12000000 }] }
+```
+
+#### `GET /api/analysis/fees?months={n}`
+
+What the held positions cost: each line's TER (`security_profile.ter_percent`), the
+value-weighted TER and its yearly cost, and the broker fees paid over the window (`transaction.fees`
+plus the absolute amount of `FEE` transactions, at the member's share). `weightedTerPercent` and
+`annualCostEur` are `null` when no line has a TER. Null fields are sent as `null`.
+
+**Response `200`:**
+```json
+{
+  "from": "2025-11-03", "to": "2026-11-03",
+  "weightedTerPercent": 0.220, "annualCostEur": 210.50,
+  "coveredValueEur": 95000.00, "totalValueEur": 123456.78,
+  "lines": [{ "ticker": "IWDA.AS", "name": "iShares Core MSCI World", "valueEur": 40000.00, "terPercent": 0.200 }],
+  "brokerFeesEur": 45.60, "brokerFeesCount": 12
+}
+```
+
 #### `GET /api/analysis/allocation-targets`
 
 The member's targets, or the shipped defaults when they have never set any. No row is created
@@ -1326,6 +1456,27 @@ answer `400` for a recurring plan: they count towards a deadline it does not hav
 - **Path:** `yearMonth` in format `yyyy-MM`
 
 **Response `200` — `GoalMonthEntryResponse`** (with `override: null`).
+
+---
+
+#### `GET /api/goals/{id}/recurring-stats`
+
+- **Auth:** Required
+
+A recurring plan's `BUY` rows of its allocation tickers on its accounts, over the last 12 calendar
+months (the current one included) cut to the plan's start and end dates. Amounts are weighted by
+the member's ownership share; the value is the bought quantity at today's price. Every key is
+always present: `currentValueEur` and the gains are null when a bought ticker has no price, the
+gains also when nothing was bought.
+
+**Response `200` — `RecurringStatsResponse`:**
+```json
+{ "from": "2026-01-15", "to": "2026-11-03",
+  "investedEur": 1887.00, "purchases": 4, "monthsWithPurchase": 3, "monthsElapsed": 11,
+  "currentValueEur": 2200.00, "gainEur": 313.00, "gainPercent": 16.59 }
+```
+
+**Errors:** 400 for a savings target, 404 for another member's goal
 
 ---
 
@@ -1810,7 +1961,13 @@ rate limiting returns `429`.
 
 **Response `200` — `AccountResponse`** (updated with latest holdings).
 
-**Errors:** `422` when the sync fails. For OKX, the response `code` is `OKX_REGION_MISMATCH` for
+After a successful sync (here and on `POST /api/crypto/exchange`), Binance's staking and Earn
+rewards of the last 180 days are written as one budget-neutral `DIVIDEND` transaction per month
+and coin, listed by `GET /api/dividends/received` with `accountType: "CRYPTO"`. A failed reward
+read is only logged and never fails the sync.
+
+**Errors:** `422` when the sync fails; for Binance, a refusal whose body carries `msg` reads
+`Binance answered <status> for <path>: <msg> (code <code>)`. For OKX, the response `code` is `OKX_REGION_MISMATCH` for
 error `50119`, `OKX_NEGATIVE_BALANCE` for a negative trading balance (a liability), or
 `OKX_STAKING_RECEIPT_IN_EARN` for BETH or OKSOL held in Earn.
 
@@ -2419,9 +2576,13 @@ never Yahoo or Nasdaq, and are scoped to the accounts the member can read. See
   "currency": "EUR",
   "exDate": "2026-10-01",
   "amountPerShare": 0.85,
-  "countsInBudget": false
+  "countsInBudget": false,
+  "amountEur": 59.50
 }]
 ```
+
+`amountEur` is `amount` in EUR: unchanged for a EUR credit, else at the latest FX rate (the price
+provider keeps no FX history) rounded to 2 dp, and an explicit `null` when no rate is available.
 
 `id` matches the forecast line it fulfils; with no known ex-date it is
 `HOLDING:accountId:ticker:tx<transactionId>` and `exDate`/`amountPerShare` are null. A `DIVIDEND`

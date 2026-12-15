@@ -78,9 +78,13 @@ GET	/api/amundi/status	AmundiController	status
 POST	/api/amundi/sync	AmundiController	sync
 GET	/api/analysis/allocation-targets	AnalysisController	targets
 PUT	/api/analysis/allocation-targets	AnalysisController	replaceTargets
+GET	/api/analysis/benchmark	AnalysisController	benchmark
 GET	/api/analysis/diversification	AnalysisController	diversification
 GET	/api/analysis/essential-expenses/estimate	AnalysisController	expenseEstimate
+GET	/api/analysis/fees	AnalysisController	fees
+GET	/api/analysis/performance	AnalysisController	performance
 GET	/api/analysis/projection	AnalysisController	projection
+GET	/api/analysis/projection/risk	AnalysisController	projectionRisk
 GET	/api/analysis/pyramid	AnalysisController	pyramid
 POST	/api/analysis/security-profiles/refresh	AnalysisController	refreshSecurityProfiles
 POST	/api/auth/activate/{token}	AuthController	activate
@@ -177,6 +181,7 @@ POST	/api/crypto/wallet	WalletController	addWallet
 DELETE	/api/crypto/wallet/{id}	WalletController	removeWallet
 POST	/api/crypto/wallet/{id}/sync	WalletController	sync
 GET	/api/dashboard	DashboardController	getDashboard
+GET	/api/dashboard/movers	DashboardController	movers
 POST	/api/degiro/auth/complete	DegiroController	completeAuth
 POST	/api/degiro/auth/initiate	DegiroController	initiateAuth
 DELETE	/api/degiro/session	DegiroController	clearSession
@@ -218,6 +223,7 @@ GET	/api/goals/{id}/history	GoalController	getHistory
 POST	/api/goals/{id}/history/extend	GoalController	extendHistory
 POST	/api/goals/{id}/history/extend/month	GoalController	extendHistoryByMonth
 GET	/api/goals/{id}/months	GoalController	getMonthlyEntries
+GET	/api/goals/{id}/recurring-stats	GoalController	recurringStats
 DELETE	/api/goals/{id}/months/{yearMonth}	GoalController	deleteMonthOverride
 PUT	/api/goals/{id}/months/{yearMonth}	GoalController	setMonthOverride
 DELETE	/api/goals/{id}/months/{yearMonth}/manual	GoalController	deleteManualContribution
@@ -308,6 +314,7 @@ DELETE	/api/sofidy/session	SofidyController	clear
 GET	/api/sofidy/status	SofidyController	status
 POST	/api/sofidy/sync	SofidyController	sync
 GET	/api/spending/by-category	SpendingController	byCategory
+GET	/api/spending/by-merchant	SpendingController	byMerchant
 GET	/api/spending/category/{categoryId}	SpendingController	categoryDetail
 POST	/api/sync/complete	SyncController	complete
 GET	/api/sync/countries	SyncController	listCountries

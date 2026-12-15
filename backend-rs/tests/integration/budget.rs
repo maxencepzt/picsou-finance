@@ -1986,3 +1986,111 @@ async fn trade_republic_trades_flow_as_investments_and_stay_out_of_spending() {
     let unspent_after = flow_after["links"].as_array().unwrap().last().unwrap();
     assert_eq!(d(&num(&unspent_after["value"])), d("1450"));
 }
+
+#[tokio::test]
+async fn spending_by_merchant_groups_the_by_category_rows_by_brand_then_label_then_counterparty() {
+    let c = ctx().await;
+    let brand: (i64, String) = picsou::db::query_as(
+        "SELECT id, display_name FROM merchant_brand WHERE logo_domain IS NOT NULL ORDER BY id LIMIT 1",
+    )
+    .fetch_one(&c.app.state.db)
+    .await
+    .unwrap();
+    let checking = c.account("Courant", AccountType::Checking).await;
+    let hidden = c.account("Caché", AccountType::Checking).await;
+    let transfer = c.category("Move", "TRANSFER", None).await;
+    let db = &c.app.state.db;
+    let row = |date: &str, amount: &str, label: Option<&str>, counterparty: Option<&str>| {
+        let mut row = NewTransaction::new(checking.id, day(date), "CB 0102", d(amount));
+        row.merchant_label = label.map(str::to_owned);
+        row.counterparty = counterparty.map(str::to_owned);
+        row
+    };
+    let mut rows = vec![
+        row("2026-01-02", "-40", Some("CARREFOUR MARKET"), None),
+        row("2026-01-03", "-60", Some("Carrefour City"), None),
+        row("2026-01-04", "-30", Some("Boulangerie Paul"), None),
+        row("2026-01-05", "-20", Some("BOULANGERIE PAUL "), None),
+        row("2026-01-06", "-25", None, Some("SNCF")),
+        row("2026-01-07", "-5", Some("sncf"), None),
+        // Left out exactly as by-category leaves them out.
+        row("2026-01-08", "1000", Some("Salary"), None),
+        row("2026-01-08", "-300", Some("To savings"), None),
+        row("2026-01-08", "-50", Some("Neutral"), None),
+    ];
+    rows[0].merchant_brand_id = Some(brand.0);
+    rows[1].merchant_brand_id = Some(brand.0);
+    rows[7].category_id = Some(transfer);
+    rows[8].budget_neutral = true;
+    for r in &rows {
+        transactions::insert(db, r, epoch()).await.unwrap();
+    }
+    c.tx(&hidden, "2026-01-03", "-99", "Hidden", None).await;
+    picsou::db::query("UPDATE account SET hidden = true WHERE id = $1")
+        .bind(hidden.id)
+        .execute(db)
+        .await
+        .unwrap();
+
+    let body = c.get("/api/spending/by-merchant").await;
+    let by_category = c.get("/api/spending/by-category").await;
+    assert_eq!(d(&num(&body["total"])), d("180"));
+    assert_eq!(d(&num(&by_category["totalExpense"])), d("180"));
+    assert_eq!(
+        (body["from"].clone(), body["to"].clone()),
+        (by_category["from"].clone(), by_category["to"].clone())
+    );
+    let merchants = body["merchants"].as_array().unwrap();
+    let field = |name: &str| {
+        merchants
+            .iter()
+            .map(|m| m[name].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        field("key"),
+        [
+            json!(format!("brand:{}", brand.0)),
+            json!("label:boulangerie paul"),
+            json!("label:sncf")
+        ]
+    );
+    assert_eq!(
+        field("label"),
+        [json!(brand.1), json!("Boulangerie Paul"), json!("Sncf")]
+    );
+    assert_eq!(field("count"), [json!(2), json!(2), json!(2)]);
+    let decimals = |name: &str| field(name).iter().map(|v| d(&num(v))).collect::<Vec<_>>();
+    assert_eq!(decimals("amount"), [d("100"), d("50"), d("30")]);
+    assert_eq!(decimals("share"), [d("55.56"), d("27.78"), d("16.67")]);
+    assert_eq!(
+        field("logoUrl"),
+        [Value::Null, Value::Null, Value::Null],
+        "logos are opt-in"
+    );
+
+    let r = c
+        .client
+        .put("/api/budget/settings")
+        .json(&json!({"cycleStartDay": 1, "logoFetchEnabled": true, "aiMode": "SUGGEST"}))
+        .send()
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let one = c.get("/api/spending/by-merchant?limit=0").await;
+    assert_eq!(one["merchants"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        d(&num(&one["total"])),
+        d("180"),
+        "the total keeps every merchant"
+    );
+    assert_eq!(
+        one["merchants"][0]["logoUrl"],
+        json!(format!("/api/merchants/{}/logo", brand.0))
+    );
+    let r = c
+        .client
+        .get("/api/spending/by-merchant?limit=x")
+        .send()
+        .await;
+    assert_eq!(r.status, 400);
+}

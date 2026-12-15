@@ -1430,3 +1430,64 @@ pub async fn check_bpce_renewal(url: &str, bank: SidecarBank, host: &str) {
     assert_eq!(status["syncStatus"], "SUCCESS");
     assert!(!status.to_string().contains("login_hint"));
 }
+
+#[tokio::test]
+async fn new_rows_are_categorized_by_the_members_rules_and_recurring_payments_are_detected() {
+    let sidecar = MockServer::start().await;
+    let (app, client, member_id) = app(&sidecar).await;
+    let first = json!({ "accounts": [account("1", "CURRENT_ACCOUNT", "10", json!({ "transactions": [
+        tx("t1", "2026-01-02", "-5", "ZZTEST ATELIER 1", json!({}))
+    ] }))] });
+    sync_with(&sidecar, &app, &client, member_id, first).await;
+    assert_eq!(category_of(&app, "ce_t1").await, None);
+
+    let created = client
+        .post("/api/categories")
+        .json(&json!({ "name": "Atelier", "kind": "EXPENSE", "parentId": null }))
+        .send()
+        .await;
+    assert_eq!(created.status, 201, "{}", created.text());
+    let category = created.json()["id"].as_i64().unwrap();
+    let rule = client
+        .post("/api/categorization-rules")
+        .json(&json!({ "matchType": "KEYWORD", "pattern": "zztest", "categoryId": category }))
+        .send()
+        .await;
+    assert_eq!(rule.status, 201, "{}", rule.text());
+
+    sidecar.reset().await;
+    let mut rows = vec![
+        tx("t1", "2026-01-02", "-5", "ZZTEST ATELIER 1", json!({})),
+        tx("t2", "2026-01-03", "-6", "ZZTEST ATELIER 2", json!({})),
+    ];
+    for (id, date) in [
+        ("g1", "2025-10-05"),
+        ("g2", "2025-11-05"),
+        ("g3", "2025-12-05"),
+        ("g4", "2026-01-05"),
+    ] {
+        rows.push(tx(id, date, "-29.90", "PRLV ZZGYM CLUB", json!({})));
+    }
+    let second = json!({ "accounts": [account("1", "CURRENT_ACCOUNT", "10", json!({ "transactions": rows }))] });
+    assert_eq!(
+        sync_with(&sidecar, &app, &client, member_id, second).await["syncStatus"],
+        "SUCCESS"
+    );
+
+    let categories: Vec<(String, Option<i64>)> = picsou::db::query_as(
+        "SELECT external_id, category_id FROM \"transaction\" WHERE external_id IN ('ce_t1', 'ce_t2') \
+         ORDER BY external_id",
+    )
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        categories,
+        vec![("ce_t1".into(), None), ("ce_t2".into(), Some(category))],
+        "a row imported by an earlier sync is left alone"
+    );
+    assert_eq!(
+        count(&app, "SELECT count(*) FROM recurring_series").await,
+        1
+    );
+}

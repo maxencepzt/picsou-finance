@@ -12,6 +12,7 @@ use chrono::{DateTime, Days, Months, NaiveDate, Utc};
 
 use super::openfigi::is_isin;
 use crate::AppState;
+use crate::accounts::analysis::performance::BenchmarkKey;
 use crate::error::AppResult;
 use crate::ledger::instrument::TickerResult;
 use crate::ledger::model::AccountType;
@@ -87,6 +88,8 @@ const ISIN_PRICING_MIGRATION_SQLITE: &str = "3";
 pub const ISIN_HISTORY_CUTOFF_KEY: &str = "isin_history.rewrite_cutoff";
 /// How far back `price_backfill` records daily prices.
 const BACKFILL_MONTHS: u32 = 12;
+/// How far back the benchmark ETFs are recorded: the Yahoo adapter's longest daily range (`5y`).
+const BENCHMARK_MONTHS: u32 = 60;
 const MAX_ISINS_PER_BOOT: usize = 25;
 const MAX_REPAIR_DURATION: chrono::Duration = chrono::Duration::seconds(60);
 
@@ -142,8 +145,17 @@ pub async fn price_backfill(state: &AppState) -> AppResult<usize> {
     if !isins.is_empty() {
         saved += prices.backfill_isin_history(&isins, from).await;
     }
+    // Held or not, and deeper than a holding: the ETFs GET /api/analysis/benchmark reads, which
+    // never fetches itself. Already-covered ones skip the provider; the daily row after this
+    // comes from the hourly refresh. Skipped above with everything else on an empty instance.
+    let benchmark_from = today
+        .checked_sub_months(Months::new(BENCHMARK_MONTHS))
+        .unwrap_or(today);
+    saved += prices
+        .backfill_historical_prices(&BenchmarkKey::tickers(), benchmark_from, false)
+        .await;
     tracing::info!(
-        "Price backfill complete: {saved} snapshots saved for {} tickers ({} crypto) and {} ISINs",
+        "Price backfill complete: {saved} snapshots saved for {} tickers ({} crypto), {} ISINs and the benchmarks",
         crypto.len() + other.len(),
         crypto.len(),
         isins.len()
