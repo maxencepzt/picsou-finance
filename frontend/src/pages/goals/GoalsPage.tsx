@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { useLocation, useNavigate, useSearchParams } from 'react-router'
+import { useNavigate, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useGoals, useCreateGoal, useUpdateGoal, useDeleteGoal } from '@/features/goals/hooks'
 import { useAccounts } from '@/features/accounts/hooks'
@@ -68,7 +68,6 @@ const emptyForm = {
 export function GoalsPage() {
   const { t } = useTranslation()
   const navigate = useNavigate()
-  const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
 
   const { data: goals, isLoading, isError, refetch } = useGoals()
@@ -97,19 +96,6 @@ export function GoalsPage() {
   })
   // `?edit=<id>`, from the projection or goal detail page: open that goal's form once loaded.
   const [pendingEditId, setPendingEditId] = useState(() => parseGoalEditParam(searchParams))
-  // Captured once from navigation state when entering via `?edit=<id>`, cleared on any manual open
-  // or when the target goal is missing so stale navigation state never hijacks later forms.
-  const [editReturn, setEditReturn] = useState<{ to: string; state: unknown } | null>(() => {
-    if (parseGoalEditParam(searchParams) == null) return null
-    const navState = location.state as { returnTo?: unknown; returnState?: unknown } | null
-    if (
-      typeof navState?.returnTo === 'string' &&
-      /^\/goals\/\d+(?:\/calendar)?(?:\?tab=(?:overview|calendar))?$/.test(navState.returnTo)
-    ) {
-      return { to: navState.returnTo, state: navState.returnState }
-    }
-    return null
-  })
   // Lazy initializer, not a bare `new Date()` in render: the React Compiler's `purity` rule
   // forbids reading the clock while rendering, and a date that changed every render would
   // re-evaluate which plans are running on every keystroke.
@@ -124,15 +110,13 @@ export function GoalsPage() {
 
   const openCreate = () => {
     formSessionRef.current += 1
-    setEditReturn(null)
     setEditingGoal(null)
     setFormError(null)
     setForm(emptyForm)
     setShowForm(true)
   }
 
-  const openEdit = (goal: GoalProgress, preserveReturn = false) => {
-    if (!preserveReturn) setEditReturn(null)
+  const openEdit = (goal: GoalProgress) => {
     setEditingGoal(goal)
     setFormError(null)
     setForm({
@@ -153,24 +137,14 @@ export function GoalsPage() {
   if (pendingEditId != null && goals) {
     setPendingEditId(null)
     const target = goals.find((g) => g.id === pendingEditId)
-    if (target) {
-      openEdit(target, true)
-    } else {
-      setEditReturn(null)
-    }
+    if (target) openEdit(target)
   }
 
   const closeForm = () => {
     formSessionRef.current += 1
-    const returnTarget = editReturn
-    setEditReturn(null)
     setShowForm(false)
     setEditingGoal(null)
     setFormError(null)
-    if (returnTarget) {
-      navigate(returnTarget.to, { replace: true, state: returnTarget.state })
-      return
-    }
     const linkParams = ['create', 'amount', 'accountId', 'edit']
     if (linkParams.some((key) => searchParams.has(key))) {
       const next = new URLSearchParams(searchParams)
