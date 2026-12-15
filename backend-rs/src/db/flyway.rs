@@ -265,6 +265,11 @@ const RENUMBERINGS: &[Renumbering] = &[
         2050086936,
     ),
     moved("33", "36", "transaction security name", -924862297),
+    // This fork applied its deposit-ceiling migration as V142 before upstream 1.2.0 took
+    // V142-V151, then as V152 before upstream 1.2.2 took V152-V155. The file is unchanged and
+    // lives at V1000, out of upstream's range; upstream's own versions then apply out of order.
+    moved("142", "1000", "account deposit ceiling", 293769879),
+    moved("152", "1000", "account deposit ceiling", 293769879),
 ];
 
 /// Flyway's PostgreSQL advisory lock number: "Flyway" in ASCII plus the table's hash.

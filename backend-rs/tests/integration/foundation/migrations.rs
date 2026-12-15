@@ -252,6 +252,47 @@ async fn renumbers_legacy_history_rows() {
     assert_eq!(script, "V93__fortuneo_session.sql");
 }
 
+#[tokio::test]
+async fn renumbers_the_forks_deposit_ceiling_from_v142_and_v152() {
+    for legacy in ["142", "152"] {
+        let db = fresh_database().await;
+        let mut conn = connect(&db).await;
+        let rank: i32 = sqlx::query_scalar(
+            "SELECT installed_rank FROM flyway_schema_history WHERE version = '1000'",
+        )
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        // The fork applied today's V1000 as V142, then as V152, before upstream took both.
+        sqlx::query(
+            "UPDATE flyway_schema_history SET version = $1, script = $2 WHERE installed_rank = $3",
+        )
+        .bind(legacy)
+        .bind(format!("V{legacy}__account_deposit_ceiling.sql"))
+        .bind(rank)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            flyway::migrate(&mut conn).await.unwrap(),
+            0,
+            "from V{legacy}"
+        );
+        let (version, script): (String, String) = sqlx::query_as(
+            "SELECT version, script FROM flyway_schema_history WHERE installed_rank = $1",
+        )
+        .bind(rank)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        assert_eq!(
+            (version.as_str(), script.as_str()),
+            ("1000", "V1000__account_deposit_ceiling.sql"),
+            "from V{legacy}"
+        );
+    }
+}
+
 const V156: &str = "V156__account_holding_isin.sql";
 
 #[tokio::test]
