@@ -88,6 +88,61 @@ async fn the_backfill_records_the_daily_series_of_held_tickers_once() {
 }
 
 #[tokio::test]
+async fn the_backfill_records_five_years_of_the_benchmarks_once_anything_is_held() {
+    let yahoo = MockServer::start().await;
+    let day = |d: i64| 1_768_478_400 - d * 86_400;
+    // Every benchmark ETF, held or not; only once something is held.
+    for ticker in ["IWDA.AS", "SXR8.DE", "C40.PA"] {
+        Mock::given(method("GET"))
+            .and(path(format!("/v8/finance/chart/{ticker}")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"chart": {"result": [{
+                    "meta": {"currency": "EUR", "regularMarketPrice": 100.0},
+                    "timestamp": [day(1500), day(1)],
+                    "indicators": {"quote": [{"close": [80.0, 100.0]}]}
+                }]}})),
+            )
+            .expect(1)
+            .mount(&yahoo)
+            .await;
+    }
+    let app = TestApp::builder()
+        .with_admin()
+        .env("YAHOO_FINANCE_BASE_URL", yahoo.uri())
+        .spawn()
+        .await;
+    assert_eq!(price_backfill(&app.state).await.unwrap(), 0);
+    let member: i64 =
+        picsou::db::query_scalar("SELECT member_id FROM app_user WHERE username = 'admin'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    let pea = accounts::insert(
+        &app.state.db,
+        &NewAccount::new(member, "PEA", AccountType::Pea),
+        app.state.clock.now(),
+    )
+    .await
+    .unwrap();
+    picsou::db::query("INSERT INTO account_holding (account_id, ticker, quantity, created_at, updated_at) VALUES ($1, 'CW8.PA', 3, now(), now())")
+        .bind(pea.id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(price_backfill(&app.state).await.unwrap(), 6);
+    let oldest: chrono::NaiveDate =
+        picsou::db::query_scalar("SELECT min(date) FROM price_snapshot WHERE ticker = 'IWDA.AS'")
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+    // Day 1500 is four years back: deeper than a holding's twelve months.
+    assert!(
+        oldest < chrono::NaiveDate::from_ymd_opt(2022, 1, 1).unwrap(),
+        "{oldest}"
+    );
+}
+
+#[tokio::test]
 async fn the_fx_cleanup_purges_once_behind_its_flag() {
     let app = TestApp::with_admin().await;
     let settings = SqlAppSettings(app.state.db.clone());
