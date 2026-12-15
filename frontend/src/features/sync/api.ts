@@ -2,6 +2,8 @@ import { api } from '@/lib/api-client'
 import { z } from 'zod'
 import type {
   Account,
+  YomoniConnectionStatus,
+  YomoniSyncResponse,
   AddCryptoExchangeRequest,
   ChainType,
   ExchangeStatus,
@@ -38,7 +40,13 @@ import type {
   BnpAuthKeypadResponse,
   BnpAuthCompleteResponse,
   BnpDeleteResponse,
+  BnpWebviewStartResponse,
+  BnpWebviewStatusResponse,
+  BnpWebviewCancelResponse,
   RevolutSessionStatus,
+  RevolutWebviewStartResponse,
+  RevolutWebviewStatusResponse,
+  RevolutWebviewCancelResponse,
   SyncProgress,
   BourseDirectSessionStatus,
   BourseDirectAuthInitResponse,
@@ -49,12 +57,15 @@ import type {
   CmesSessionStatus,
   CmesAuthInitResponse,
   NatixisSessionStatus,
+  PremiereBriqueSessionStatus,
   NatixisAuthInitResponse,
   CicSessionStatus,
   CicAuthInitResponse,
+  CicBank,
   AmexSessionStatus,
-  AmexAuthInitResponse,
-  AmexOtpMethod,
+  AmexWebviewStartResponse,
+  AmexWebviewStatusResponse,
+  AmexWebviewCancelResponse,
   FortuneoSessionStatus,
   FortuneoAuthInitResponse,
   CorumSessionStatus,
@@ -97,6 +108,7 @@ export const bankSyncApi = {
           institutionId: string
           institutionName: string
           status: string
+          errorCode?: string | null
           authLink: string | null
           lastSyncedAt: string | null
         }[]
@@ -392,6 +404,22 @@ export const bnpApi = {
       .then(r => r.data),
 
   clearSession: () => api.delete<BnpDeleteResponse>('/bnp/session').then(r => r.data),
+
+  /** Picsou Desktop only: opens a native OS WebView directly on the bank's login page. */
+  startWebview: (brand: BnpBrand) =>
+    api.post<BnpWebviewStartResponse>('/bnp/webview/start', { brand }).then(r => r.data),
+
+  getWebviewStatus: (processId: string) =>
+    api
+      .get<BnpWebviewStatusResponse>(`/bnp/webview/status/${encodeURIComponent(processId)}`, {
+        skipGlobalErrorRedirect: true,
+      })
+      .then(r => r.data),
+
+  cancelWebview: (processId: string) =>
+    api
+      .post<BnpWebviewCancelResponse>(`/bnp/webview/cancel/${encodeURIComponent(processId)}`)
+      .then(r => r.data),
 }
 
 // --- Revolut ---
@@ -411,6 +439,22 @@ export const revolutApi = {
 
   clearSession: () =>
     api.delete('/revolut/session'),
+
+  /** Picsou Desktop only: opens a native OS WebView directly on app.revolut.com. */
+  startWebview: () =>
+    api.post<RevolutWebviewStartResponse>('/revolut/webview/start').then(r => r.data),
+
+  getWebviewStatus: (processId: string) =>
+    api
+      .get<RevolutWebviewStatusResponse>(`/revolut/webview/status/${encodeURIComponent(processId)}`, {
+        skipGlobalErrorRedirect: true,
+      })
+      .then(r => r.data),
+
+  cancelWebview: (processId: string) =>
+    api
+      .post<RevolutWebviewCancelResponse>(`/revolut/webview/cancel/${encodeURIComponent(processId)}`)
+      .then(r => r.data),
 }
 
 // --- DEGIRO ---
@@ -479,14 +523,37 @@ export const cmesApi = sidecarApi<CmesSessionStatus, CmesAuthInitResponse>('/cme
 
 export const natixisApi = {
   ...sidecarApi<NatixisSessionStatus, NatixisAuthInitResponse>('/natixis'),
-  initiateAuth: (email: string, password: string) =>
-    api.post<NatixisAuthInitResponse>('/natixis/auth/initiate', { email, password }).then(r => r.data),
+  initiateAuth: (email: string, password: string, companyNumber?: number) =>
+    api.post<NatixisAuthInitResponse>(
+      '/natixis/auth/initiate',
+      companyNumber !== undefined ? { email, password, companyNumber } : { email, password },
+    ).then(r => r.data),
 }
 
-// --- CIC online banking (livrets the PSD2 connection does not expose) ---
+// --- La Première Brique (one call with the e-mail and password; no second factor) ---
+
+export const premiereBriqueApi = {
+  authenticate: (email: string, password: string) =>
+    api.post<PremiereBriqueSessionStatus>('/premiere-brique/auth', { email, password }).then(r => r.data),
+
+  sync: () => api.post<PremiereBriqueSessionStatus>('/premiere-brique/sync').then(r => r.data),
+
+  getStatus: () =>
+    api
+      .get<PremiereBriqueSessionStatus>('/premiere-brique/status', { skipGlobalErrorRedirect: true })
+      .then(r => r.data),
+
+  clearSession: () => api.delete('/premiere-brique/session'),
+}
+
+// --- CIC and Crédit Mutuel online banking (livrets the PSD2 connection does not expose) ---
 
 export const cicApi = {
   ...sidecarApi<CicSessionStatus, CicAuthInitResponse>('/cic'),
+
+  // `bank` is the site the login is for: the two banks share the connector.
+  initiateAuth: (login: string, password: string, bank: CicBank = 'CIC') =>
+    api.post<CicAuthInitResponse>('/cic/auth/initiate', { login, password, bank }).then(r => r.data),
 
   // Logs in again from the credentials stored at the last login.
   reconnect: () =>
@@ -496,16 +563,6 @@ export const cicApi = {
 // --- American Express ---
 
 export const amexApi = {
-  initiateAuth: (login: string, password: string, method: AmexOtpMethod) =>
-    api
-      .post<AmexAuthInitResponse>('/amex/auth/initiate', { login, password, method })
-      .then(r => r.data),
-
-  completeAuth: (processId: string, code: string) =>
-    api
-      .post<AmexSessionStatus>('/amex/auth/complete', { processId, otp: code })
-      .then(r => r.data),
-
   sync: () => api.post<AmexSessionStatus>('/amex/sync').then(r => r.data),
 
   recoverHistory: () => api.post<AmexSessionStatus>('/amex/history-recovery').then(r => r.data),
@@ -518,6 +575,25 @@ export const amexApi = {
       .then(r => r.data),
 
   clearSession: () => api.delete('/amex/session'),
+
+  /**
+   * Opens the AMEX login: a native OS WebView on Picsou Desktop, a remote
+   * browser shown in the panel otherwise. The viewport sizes the remote screen.
+   */
+  startWebview: (viewport?: { width: number; height: number }) =>
+    api.post<AmexWebviewStartResponse>('/amex/webview/start', { viewport }).then(r => r.data),
+
+  getWebviewStatus: (processId: string) =>
+    api
+      .get<AmexWebviewStatusResponse>(`/amex/webview/status/${encodeURIComponent(processId)}`, {
+        skipGlobalErrorRedirect: true,
+      })
+      .then(r => r.data),
+
+  cancelWebview: (processId: string) =>
+    api
+      .post<AmexWebviewCancelResponse>(`/amex/webview/cancel/${encodeURIComponent(processId)}`)
+      .then(r => r.data),
 }
 
 // --- Fortuneo ---
@@ -711,6 +787,17 @@ export const simplefinApi = {
   sync: () => api.post<Account[]>('/simplefin/sync').then(r => r.data),
 
   disconnect: () => api.delete('/simplefin/connection').then(r => r.data),
+}
+
+export const yomoniApi = {
+  getStatus: () => api.get<YomoniConnectionStatus>('/yomoni/status').then(r => r.data),
+
+  connect: (username: string, password: string) =>
+    api.post<YomoniSyncResponse>('/yomoni/connect', { username, password }).then(r => r.data),
+
+  sync: () => api.post<YomoniSyncResponse>('/yomoni/sync').then(r => r.data),
+
+  disconnect: () => api.delete('/yomoni/connection').then(r => r.data),
 }
 
 export const wiseApi = {

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next'
 import { MoreHorizontal, type LucideIcon } from 'lucide-react'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { cn } from '@/lib/utils'
+import { prefetchRoute } from '@/app/route-prefetch'
 import { CLASSIC_SETTINGS_NAV_ITEM, FAMILY_NAV_ITEM, NAV_ITEMS, SYNC_NAV_ITEM, isNavActive, type NavEntry } from './sidebar-nav-items'
 
 /**
@@ -32,7 +33,15 @@ function BarItem({ active, icon: Icon, label, ...rest }: { active: boolean; icon
   const icon = <Icon className={cn('size-5', active && 'text-primary')} aria-hidden="true" />
   if (rest.to != null) {
     return (
-      <NavLink to={rest.to} end={rest.to === '/'} aria-current={active ? 'page' : undefined} className={className}>
+      <NavLink
+        to={rest.to}
+        end={rest.to === '/'}
+        aria-current={active ? 'page' : undefined}
+        onMouseEnter={() => prefetchRoute(rest.to)}
+        onFocus={() => prefetchRoute(rest.to)}
+        onTouchStart={() => prefetchRoute(rest.to)}
+        className={className}
+      >
         {icon}
         <span>{label}</span>
       </NavLink>
@@ -84,6 +93,7 @@ export function MobileBottomNav() {
                   key={item.path}
                   to={item.path}
                   onClick={() => setMoreOpen(false)}
+                  onTouchStart={() => prefetchRoute(item.path)}
                   aria-current={active ? 'page' : undefined}
                   className={cn(
                     'flex min-h-12 items-center gap-3 rounded-lg px-3 text-sm font-medium',

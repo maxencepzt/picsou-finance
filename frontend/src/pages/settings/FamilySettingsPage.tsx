@@ -105,6 +105,8 @@ function MemberManagement() {
             const status = memberStatus(member)
             const canInvite = !status.independent && member.managed && !member.hasLogin
             const canReinvite = !status.independent && !member.activated && member.hasLogin
+            // The administrator's own login is not a managed profile: it cannot be deleted from here.
+            const canDelete = !isOwnProfile && member.managed
             return (
               <li key={member.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 py-3 first:pt-0">
                 <span
@@ -135,7 +137,7 @@ function MemberManagement() {
                       {canInvite ? t('family.settings.createLogin') : t('family.settings.regenerateLink')}
                     </Button>
                   )}
-                  {!isOwnProfile && (
+                  {canDelete && (
                     <Button
                       variant="ghost"
                       size="icon-xs"
@@ -197,9 +199,14 @@ function MemberManagement() {
 
       <ConfirmDialog
         open={memberToDelete !== null}
-        onOpenChange={(open) => { if (!open) { setMemberToDelete(null); deleteMember.reset() } }}
+        onOpenChange={(open) => {
+          if (!open && !deleteMember.isPending) {
+            setMemberToDelete(null)
+            deleteMember.reset()
+          }
+        }}
         title={t('family.settings.deleteMemberTitle')}
-        description={t('family.settings.deleteMemberWarning', { name: memberToDelete?.displayName })}
+        description={t('family.settings.deleteMemberWarning', { name: memberToDelete?.displayName ?? '' })}
         onConfirm={() => {
           if (memberToDelete) {
             // Close only on success — on error the dialog stays open and shows why.

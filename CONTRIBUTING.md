@@ -5,45 +5,40 @@ side of getting a change merged.
 
 ## Prerequisites
 
-- GNU Make, Docker
-- Java 21 + Maven (backend). Maven enforces Java 21 during `validate`: point
-  `JAVA_HOME` at a JDK 21.
-- [Bun](https://bun.sh) (frontend)
+GNU Make, Docker, Rust stable with `rustfmt` and `clippy`, [Bun](https://bun.sh), and Python 3
+(for `make new-migration`, `make changelog`, `make desktop`, `make integration-backend SHARD=i/n`,
+`make test-repo` (with PyYAML) and the maintainers' release flow).
 
 ## Commands
 
 Every command runs from the repository root. CI calls the same targets, so a
 green `make test-…` locally is the CI job. `make help` lists them.
 
-| Command | What it does |
-|---|---|
-| `make dev` | PostgreSQL in Docker on `127.0.0.1:5432` (container `picsou-db` with user, password and database `picsou`, kept between runs), the backend on http://localhost:8080 (`dev` profile, with the `JWT_SECRET` and `CRYPTO_ENCRYPTION_KEY` generated when `picsou-db` is created and stored in it, so every checkout decrypts the same data; exported values win; a `picsou-db` created by hand before `make dev` holds none, so export the `JWT_SECRET` and `CRYPTO_ENCRYPTION_KEY` you ran it with) and Vite on https://localhost:5173 (proxies `/api/*` to the backend). Ctrl-C stops both processes. |
-| `make test` | Every suite below, in order. |
-| `make test-backend` | Backend Maven tests. `TEST=GoalServiceTest` or `TEST=GoalServiceTest#method` runs one class or method. The PostgreSQL tests need Docker and skip themselves without it. `SOFIDY_PYTHON=python3` also runs the Java/Python Sofidy contract test (`pip install -r services/base/requirements.txt` first). To run one of CI's shards: `python3 .github/scripts/backend_shards.py --shards 3 --shard 2 --out /tmp/s && make test-backend SHARD_INCLUDES=/tmp/s/backend-shard-2.includes` (shard 3 writes `backend-shard-3.excludes`: pass it as `SHARD_EXCLUDES`). Without `--timings` the split is by hash, not CI's timed one. |
-| `make test-frontend` | ESLint (zero warnings), TypeScript, Vitest. |
-| `make lint-frontend` | ESLint (zero warnings) and TypeScript only. |
-| `make unit-frontend [SHARD=1/2]` | Vitest only, optionally one shard (CI runs two). |
-| `make test-e2e` | Playwright against demo mode; starts its own Vite, so stop `make dev` first (port 5173). |
-| `make test-sidecar SIDECAR=tr-auth` | Builds one connector's shared base and image, then runs its tests inside it. |
-| `make test-sidecars` | The `services/base` tests, then every connector. |
-| `make build` | Every image Compose builds: the app, the connectors and their bases. `SERVICES="app tr-auth"` builds only those. |
-| `make desktop` | The Linux desktop app (`.deb`, AppImage) from the same jar and SPA, with the Docker release's Java and PostgreSQL majors. See [desktop-app.md](docs/features/desktop-app.md). |
-| `make format` | Prettier on the frontend sources. |
-| `make deps` | Reinstalls the frontend dependencies (after a `bun.lock` change). |
-| `make release VERSION=x.y.z` | Maintainers. Checks that `CHANGELOG.md` has a `## [x.y.z]` section, that the tree is clean and `HEAD` is on `origin/main`, then tags and pushes the tag (`REMOTE=upstream` from a fork). CI publishes the images and the chart once green. |
+`make help` prints every target with its options (the `Makefile` is the source of truth). Notes
+the help does not carry:
 
-`bun run build` (`tsc` + Vite) runs inside the app image, so `make build` fails on
-a type error.
+- `make new-connector NAME=example-savings` creates an isolated draft with
+  [shared connector components and synthetic tests](docs/features/bank-sync.md#starting-an-employee-savings-connector).
+  It does not register a bank or enable background imports.
+- `make dev` keeps its PostgreSQL container `picsou-db` between runs and generates the `JWT_SECRET` and
+  `CRYPTO_ENCRYPTION_KEY` once, stored in it, so every checkout decrypts the same data. A
+  `picsou-db` created by hand holds none: export the ones you ran it with. Exported values win.
+- `make test-backend` needs PostgreSQL 16 at `127.0.0.1:55432`, user `picsou`, trust
+  authentication; for example `docker run -d --name picsou-test-db -p 127.0.0.1:55432:5432 -e POSTGRES_USER=picsou -e POSTGRES_HOST_AUTH_METHOD=trust postgres:16-alpine`.
+- `make test-e2e` starts its own Vite: stop `make dev` first (port 5173).
+- After a `bun.lock` change run `make deps`: it is not in `make help`, and the other frontend targets
+  (`make test-frontend`, `make test-e2e`) only install when `frontend/node_modules` is missing.
+- `make desktop`: see [desktop-app.md](docs/features/desktop-app.md).
+- `make changelog` and `make release` are for maintainers (see [Releases](#releases)).
 
-The `dev` profile points each bank connector at its own `127.0.0.1` port
-(`backend/src/main/resources/application-dev.yml`). To use one, start its sidecar
-from `services/<name>/` with `APP_SIDECAR_API_KEY=<same key as the backend> uvicorn main:app --port <port>`
+To run a bank connector's sidecar against `make dev`, see `backend-rs/src/sidecars.tsv` for its port and
+start it from `services/<name>/` with `APP_SIDECAR_API_KEY=<same key as the backend> uvicorn main:app --port <port>`
 (PYTHONPATH must include `services/base`; Revolut and AMEX also need the Xvfb display their
 `entrypoint.sh` starts; the main image has no entrypoint script).
 
 ### HTTPS in development
 
-Some bank integrations require HTTPS, so Vite serves `https://localhost:5173`.
+Some bank integrations require HTTPS, so Vite serves `https://localhost:5173` (`frontend/vite.config.ts`).
 For a certificate the browser trusts, install `mkcert` and run from `frontend/`:
 
 ```bash
@@ -56,64 +51,63 @@ accept the browser warning once.
 
 ## Conventions
 
-- **Branches**: `feature/xxx`, `fix/xxx`, `refactor/xxx`, cut from the
-  [release branch](#release-branches) you target.
+- **Branches**: `feature/xxx`, `fix/xxx`, `refactor/xxx`, cut from `main`
+  (see [Releases](#releases)).
 - **Commits**: [Conventional Commits](https://www.conventionalcommits.org/) —
   `feat(scope):`, `fix(scope):`, `refactor(scope):`, `docs:`, `test:`, `chore:`.
-- **Code style**: read [`docs/conventions/`](docs/conventions/) and the
-  module guides ([`backend/CLAUDE.md`](backend/CLAUDE.md),
-  [`frontend/CLAUDE.md`](frontend/CLAUDE.md)) before coding. The
-  non-negotiables live in [`docs/CODING_RULES.md`](docs/CODING_RULES.md).
-- **Database**: schema changes go through Flyway migrations
-  (`backend/src/main/resources/db/migration/`) — never edit a migration that is on
-  `main`; add a new versioned file (numbering: see
+- **Code style**: read [`docs/conventions/`](docs/conventions/) and
+  [`backend-rs/README.md`](backend-rs/README.md) before coding. The mechanical
+  rules are tests (`frontend/src/conventions.test.ts`,
+  `.github/tests/test_repo_conventions.py`, `backend-rs/tests/integration/foundation/`).
+- **Database**: schema changes go through migrations
+  (`backend-rs/migrations/`); add a new versioned file (numbering: see
   [Before you open a pull request](#before-you-open-a-pull-request)).
 - **i18n**: user-visible strings go through `useTranslation()`; add every new
   key to all four locale files (`fr`, `en`, `de`, `es`).
 - **UI & design guardrails**: read [UI, design & copy standards](#ui-design--copy-standards-blocking-in-ci-and-review)
-  and [`DESIGN.md`](DESIGN.md) before touching any screen. Core rules are enforced
-  automatically by `frontend/src/design-guardrails.test.ts` during `make test-frontend`.
+  and [`DESIGN.md`](DESIGN.md) before touching any screen.
 
 ## UI, design & copy standards (blocking in CI and review)
 
 Pull requests that change the frontend **must** follow the rules below. Violating them breaks
-visual consistency across Picsou and **blocks merge** (both in automated CI via
-`frontend/src/design-guardrails.test.ts` and in maintainer review). When a rule is violated, the PR
-is rejected with the matching rule and expected pattern.
+visual consistency across Picsou and **blocks merge** (in the guard tests and in maintainer review).
+When a rule is violated, the PR is rejected with the matching rule and expected pattern.
+
+In the maxencepzt fork, [`DESIGN.md`](DESIGN.md) ("Coffre Nocturne") is authoritative: where a rule
+below disagrees with it, `DESIGN.md` wins
+([ADR](docs/decisions/2026-11-23-fork-merges-upstream-function-keeps-its-design.md)).
 
 ### 1. Typography & readable text sizes
-- **Single font family (`Plus Jakarta Sans`)**: Picsou uses `'Plus Jakarta Sans Variable', sans-serif`
-  globally (`frontend/src/index.css`). Never swap it back to Geist, never pair a second display/serif
-  font, and never load external CDN fonts. *(Enforced in CI.)*
+- **Single font family (`Geist Variable`)**: Picsou uses `@fontsource-variable/geist` globally
+  (`frontend/src/index.css`), with tabular figures for amounts. Hierarchy comes from weight and size:
+  never pair a second family and never load external CDN fonts.
 - **Body & description paragraphs**: always use `text-sm` (`0.875rem`), never `text-xs`, for
   descriptions, hints, scopes, banners, and form help text. Reserve `text-xs` strictly for compact
   metadata (dates, counters, badges, table column headers).
 - **Placeholders**: keep placeholders muted (`placeholder:text-muted-foreground/45`, configured
-  globally in `Input`). Never use misleading example numbers (such as `placeholder="100"`) that
-  look like prefilled values; use explicit unit labels (e.g., `Montant (€)`).
+  globally in `Input`); the unit goes in the label (`Montant (€)`), not an example number in the
+  field (`layout-guardrails.test.ts`).
 
 ### 2. Palette & restraint
-- **No yellow or amber UI chrome**: never use `bg-amber-*`, `text-amber-*`, `border-amber-*`,
-  `bg-yellow-*`, `text-yellow-*`, or `border-yellow-*` for banners, cards, badges, warnings, or
-  buttons. Use neutral muted surfaces, Coffre Blue (`primary`) for primary interactive state, or
-  `destructive` red for real errors and destructive actions. *(Enforced in CI; only the 3 tiny
-  semantic status dots in `PriceFreshnessDot`, `LoanMonthlyBreakdownCard`, and `SetupStepAdmin` are
-  exempt.)*
-- **No blue-on-blue icon boxes**: icons inside neutral containers use `bg-muted text-foreground` or
-  `text-muted-foreground`, never saturated blue boxes inside blue cards.
+- **Semantic tokens only**: never use raw palette classes (`bg-amber-*`, `text-emerald-*`,
+  `bg-blue-*`…). Coffre Blue (`primary`) is the only saturated colour on interactive chrome;
+  movement uses `gain` / `loss` / `warning`, always with a sign and an arrow (`Delta`); each asset
+  class has its fixed `--class-*` colour (`lib/asset-classes.ts`); `destructive` is for real errors and
+  destructive actions. See [`DESIGN.md`](DESIGN.md).
+- **No saturated-on-saturated icon boxes**: icons inside neutral containers use `bg-muted text-foreground` or
+  `text-muted-foreground`, never saturated boxes inside saturated cards.
 - **No bare `variant="link"` buttons**: use `variant="outline"` or `variant="ghost"` buttons for
-  actions, never unstyled blue text link-buttons. *(Enforced in CI.)*
+  actions, never unstyled text link-buttons. *(Enforced in CI.)*
 
 ### 3. Layout widths, spacing & grids
-- **Main workspace width**: pages sit inside `AppLayout` (`mx-auto w-full max-w-7xl` with
-  `p-4 md:px-6 md:py-2 lg:px-8`), keeping wide monitors centered and airy. Do not break out of this
-  container with arbitrary full-bleed wrappers or cramped `px-1` padding.
+- **Main workspace width**: pages sit inside the `AppLayout` container
+  (`frontend/src/components/layout/AppLayout.tsx`). Do not break out of it with arbitrary
+  full-bleed wrappers or cramped `px-1` padding.
 - **Sidebar**: Picsou uses one single full-height desktop sidebar (`w-64`, `AppSidebar.tsx`) with
-  the navigation items, the compact `SidebarWhatsNewCard` ("Nouveautés" + GitHub star), and one
+  the navigation items and one
   unified account dropdown menu at the bottom (Settings, Sync, Privacy toggle, Admin, Logout). Do
   not add floating corner buttons or extra sidebars.
-- **Custom CSS grids**: whenever writing arbitrary `grid-cols-[...]` tracks (for example
-  `lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]`), always wrap `fr` tracks in `minmax(0, ...)` and put
+- **Custom CSS grids**: `fr` tracks are wrapped in `minmax(0, ...)` (`layout-guardrails.test.ts`); put
   `min-w-0` on flexing text containers so long strings (IBANs, URLs, rule patterns) truncate cleanly
   instead of blowing out column widths.
 - **Tables**: every data `<table>` must sit inside an `overflow-x-auto` (or `overflow-auto`) wrapper
@@ -133,9 +127,8 @@ is rejected with the matching rule and expected pattern.
   `AccountsPage` pattern: display "All" plus up to 5 populated categories in the primary bar, and
   tuck empty or overflow categories into a discreet custom `DropdownMenu` ("Plus" / "More") on the
   right (showing the active overflow label on the trigger when selected).
-- **Time-range selectors**: charts use `TimeRangeSelector` with compact standard platform labels
-  (`24H`, `7J`, `1M`, `3M`, `YTD`, `1A`, `Tout` in French) paired with full hover tooltips
-  (`dashboard.rangeTitles.*`).
+- **Time-range selectors**: charts use `TimeRangeSelector` (compact labels, full hover tooltips
+  from `dashboard.rangeTitles.*`).
 
 ### 5. Modals, popovers, z-index & scrolling
 - **Tall modals & horizontal safety**: `DialogContent` (`components/ui/dialog.tsx`) must always
@@ -149,8 +142,8 @@ is rejected with the matching rule and expected pattern.
   - `DropdownMenu` / `Select` / autocomplete popovers (`[data-radix-popper-content-wrapper]`): `z-[60]`
   - `Tooltip`: `z-[70]`
 - **Popover collision padding & surface**: all Radix popovers (`DropdownMenuContent`,
-  `SelectContent`, `TooltipContent`) keep `collisionPadding={16}` (`12` for tooltips) and crisp
-  opaque `bg-popover border border-border/60 shadow-lg` surfaces so menus never clip off viewport
+  `SelectContent`, `TooltipContent`) keep `collisionPadding={16}` (`12` for tooltips); menus use
+  opaque `bg-popover border border-border/60 shadow-lg` surfaces and tooltips an inverted `bg-foreground` one, so menus never clip off viewport
   edges or bleed text through behind them.
 
 ### 6. Standard components (no native OS widgets)
@@ -204,72 +197,43 @@ Documentation lives in `docs/` and is written in **English**:
   [`docs/templates/DECISION.md`](docs/templates/DECISION.md)).
 - Commit docs updates together with the related code.
 
-## Release branches
+## Releases
 
-Work is staged on one branch per upcoming release, never on `main` directly. `main` only receives
-finished releases, and a release is tagged from it (`make release`).
+`main` is the development branch. Every pull request branches from `main` and targets `main`.
 
-| You change | Target | Example |
-|---|---|---|
-| A bug fix (`fix/xxx`), a patch or minor dependency bump | the patch branch | `release/1.2.3` |
-| A feature, refactor or major dependency bump (`feature/xxx`, `refactor/xxx`) | the next minor branch | `release/1.3.0` |
-
-- **Which branch.** The open `release/x.y.z` whose version is the next patch (fixes) or the next
-  minor (features) after the latest stable tag (ignore prerelease tags such as `1.3.0-rc.1`). List
-  them with `git fetch --prune origin && git branch -r --list 'origin/release/*'`; if none matches,
-  ask in the issue. In a clone of your fork, `origin` is the fork, and a fork can keep a branch
-  that was deleted here: run both commands with the remote that points to this repository instead
-  (usually named `upstream`). A fix that is large or changes behaviour goes to the minor branch. A
-  follow-up to an open pull request goes to the same branch as its parent.
-- **A released branch is deleted.** `release/1.1.1` and `release/1.2.0` both shipped in 1.2.0 and
-  no longer exist. Never branch from, sync with or target a release branch that the command above
-  does not list. Without `--prune`, `git fetch` keeps a deleted branch in your clone. If your
-  branch started from a released branch, merge the open branch into your branch and target the
-  open branch. The open branches are cut from `main` after the release, so they contain the
-  released branch.
-- **Branch and sync from the target**, not from `main`: `git fetch --prune origin`, then
-  `git switch -c fix/xxx origin/release/1.2.3`; to sync, `git fetch origin` again and merge
-  `origin/release/1.2.3` into your branch (a merge, not a rebase). Compare your diff
-  against the same branch.
-- **Migrations** take the next free `V<n>` across `main` and every open release branch, so two
-  releases never ship the same version. Two pull requests on different release branches can still
-  pick the same number, each green on its own branch, and the collision would only surface when
-  `main` is merged into the minor branch. So before merging a pull request that adds a migration,
-  a maintainer runs `git fetch origin` and checks that its version is neither on `main` nor on any
-  other open release branch (for each such `<branch>`, `git ls-tree --name-only origin/<branch>
-  backend/src/main/resources/db/migration/ | grep '/V<n>__'` prints nothing); if it is on one, the
-  pull request renumbers first. Merges are done one at a time, which serialises the check.
-- **`CHANGELOG.md`**: your entry goes under `[Unreleased]` on the target branch. Before the merge
-  into `main`, a maintainer freezes the release branch (nothing else merges into it), renames that
-  section to `## [x.y.z]` on it (`make release` requires it) and leaves an empty `[Unreleased]`
-  above it. A fix that misses the freeze waits for the next release branch.
-- **Release flow (maintainers).**
-  1. Merge `release/1.2.3` into `main` with a pull request (a merge commit, not a squash), pull
-     `main`, and run `make release VERSION=1.2.3` (`HEAD` must be on `origin/main`).
-  2. Merge `main` into `release/1.3.0`, so every fix released in 1.2.3 reaches 1.3.0 (a merge,
-     not a rebase). Do this after every patch release. `CHANGELOG.md` conflicts there: keep the
-     `## [1.2.3]` section from `main` and every entry under `[Unreleased]`.
-  3. When 1.3.0 is ready, freeze the open patch branch too: nothing else merges into it until
-     step 4 deletes it. If it holds commits that no release shipped, merge it into `release/1.3.0`
-     before you rename the `[Unreleased]` section there, so that its entries land in `## [1.3.0]`
-     and its commits ship in 1.3.0 (1.2.0 took `release/1.1.1` this way). Then merge
-     `release/1.3.0` into `main` and run `make release VERSION=1.3.0`.
-  4. After each release, cut the next branches from `main` (`release/1.2.4` after 1.2.3,
-     `release/1.3.1` and `release/1.4.0` after 1.3.0). A minor release also ends the patch branch
-     that was open before it. Retarget every pull request that is still open against a branch you
-     are about to delete, then delete the branch. Update the branch names in this section and in
-     [`CLAUDE.md`](CLAUDE.md).
-- **Exception.** A change to the release workflow itself (these rules, the CI triggers) targets
-  `main`. Once it is merged, a maintainer merges `main` into every open release branch, because a
-  push to a release branch runs the workflow files of that branch. Ask a maintainer before you open
-  any other pull request against `main`.
-- CI runs on pull requests to any branch, and on pushes to `main` and `release/**` (pushes to a
-  release branch run the checks and publish nothing).
+- **Branch and sync from `main`**: `git fetch origin`, then `git switch -c fix/xxx origin/main`
+  (from a fork, use the remote pointing to this repository, usually `upstream`). To sync,
+  `git fetch origin` and merge `origin/main` into your branch (a merge, not a rebase). Compare
+  your diff against `origin/main`.
+- **Keep `main` releasable.** Only complete slices merge, with no feature-flag framework. A change
+  that needs several pull requests keeps its later parts in draft until they are ready to ship.
+- **Version numbers.** Every release bumps the patch number (`1.3.2`, `1.3.3`, …). A minor bump
+  happens only for a very large update, decided by the maintainer.
+- **Migrations** take the next free `V<n>` on up-to-date `main` (`make new-migration NAME=x`
+  computes both PostgreSQL and SQLite versions). If another pull request merges first, renumber
+  your unmerged file.
+- **Changelog**: [`changelog.d/`](changelog.d/README.md) fragments, not lines in `CHANGELOG.md`.
+- **Release flow (maintainers).** A release is a tag on `main`:
+  1. Merge what is ready on `main`.
+  2. Run `make changelog VERSION=x.y.z`: it moves the `changelog.d/` fragments and any entry
+     still under `[Unreleased]` into a new `## [x.y.z]` section (leaving an empty
+     `## [Unreleased]` above it) and deletes the fragments. Bump `frontend/package.json`, and run
+     `python3 .github/scripts/desktop_release.py stamp x.y.z` to align `desktop/src-tauri` and
+     `backend-rs` (`Cargo.toml` and `Cargo.lock`). Merge that commit to `main`.
+  3. Pull `main` and run `make release VERSION=x.y.z` (`HEAD` must be on `origin/main`). Pushing
+     the tag runs CI to publish the Docker images and the Helm chart.
+  4. Publish the GitHub Release for that tag using the `CHANGELOG.md` section as the release
+     notes. Publishing the GitHub Release starts the desktop installers workflow.
+- **Maintenance branches (`release/x.y`).** Cut from a release tag only for a security or
+  data-loss fix to an already published version. A maintenance branch never contains a migration
+  (a fix that needs one ships forward from `main`), and its GitHub Release is not marked latest
+  (the desktop updater reads `releases/latest`). `make release` only tags `main`: tag the
+  maintenance branch with `git tag x.y.z` and `git push origin refs/tags/x.y.z`, then publish its
+  GitHub Release with "Set as the latest release" unchecked.
 
 ## Before you open a pull request
 
-The pull requests that merge fastest here are small, focused, synced with the branch they target
-(`main` or a [release branch](#release-branches)) and green when review starts. Measured on the 101 pull requests opened between 2026-10-20 and 2026-11-06, those
+The pull requests that merge fastest here are small, focused, synced with `main` and green when review starts. Measured on the 101 pull requests opened between 2026-10-20 and 2026-11-06, those
 of at most 600 changed lines averaged 4.6 commits and 2.6 CodeRabbit reviews; the larger ones
 averaged 17.8 commits and 7.9 reviews, and 52% of those above 2,000 lines are merged so far against 98%
 of those at or below 600. [The pull request template](.github/PULL_REQUEST_TEMPLATE.md) repeats
@@ -277,44 +241,49 @@ the checklist below.
 
 1. **One concern per pull request.** A refactor, a feature and a dependency bump are three pull
    requests. Do not mix a mechanical change (rename, move, reformat) with behaviour changes.
-2. **Stay under about 600 changed lines**, not counting lockfiles, `CHANGELOG.md`, snapshots and
+2. **Stay under about 600 changed lines**, not counting lockfiles, the changelog, snapshots and
    fixtures. It is a soft budget: a workflow comments when a ready, human-authored pull request
-   against `main` or a release branch is above it (never on a draft or a bot's) and never blocks it. If the work is
-   bigger, land a small refactor first, then the feature in slices that each build and pass on
-   their own. If it cannot be split, say why in the description.
+   against `main` or `release/**` is above it (never on a draft or a bot's) and never blocks it.
+   When GitHub requests a CI run, `PR size` uses the default branch's script to read the changed
+   files through the API. It can update the same comment on a fork's pull request without
+   running any code from the fork. For larger changes, land a small refactor first, then
+   the feature in complete slices that each build and
+   pass on their own (keep later pull requests in draft until they are ready to ship, with no
+   feature-flag framework). If it cannot be split, say why in the description.
 3. **Discuss first** what is not a bug fix: open an issue for a feature, a new bank connector or a
    schema change, and agree on the approach before writing it. Check
    [`docs/decisions/`](docs/decisions/) for a choice that was already evaluated.
-4. **Sync with the branch you target and get CI green before asking for review.** Merge that
-   branch (a release branch, see [Release branches](#release-branches)) into yours
-   (a merge, not a rebase, so commits others fetched stay valid) right before you open the pull request and again before you ask for another
-   round; run the `make test-…` targets your change touches. Open a draft while it is red.
+4. **Sync with `main` and get CI green before asking for review.** Merge `origin/main` (or
+   `upstream/main` from a fork) into your branch (a merge, not a rebase, so commits others fetched
+   stay valid) right before you open the pull request and again before you ask for another round;
+   run the `make test-…` targets your change touches. Open a draft while it is red. A draft runs
+   a light CI selection (no image builds, browsers, macOS or Windows runners); marking it ready for
+   review starts the full run, and a pull request merges only on that full run.
 5. **Test every behaviour change**, including the failure case (a fix starts with a test that
    fails without it). Tests must not depend on the date or the time of day: inject a `Clock` or
-   use dates relative to a fixed one, never `LocalDate.now()` against a literal date. A test that
+   use dates relative to a fixed one, never `Utc::now()` or `new Date()` against a literal date. A test that
    is green today and red next month blocks every other pull request.
-6. **Migrations.** Take the next free `V<n>` on an up-to-date target branch, counting `main` and
-   every open `release/*` branch (all of them can still take a number). Another open pull request
-   may take the same number: whichever merges second renumbers its own **unmerged** files (and
-   anything that names them) after syncing, keeping their order and numbering them after the
-   latest version on the target branch; `MigrationVersionsTest` fails the build on a duplicate.
-   Never renumber or edit a migration that is already on `main` or a release branch
+6. **Migrations.** Take the next free `V<n>` on up-to-date `main` (`make new-migration NAME=<slug>`
+   computes it for PostgreSQL and SQLite). Another open pull request may take the same number:
+   whichever merges second renumbers its own **unmerged** files (and anything that names them)
+   after syncing with `main`, keeping their order and numbering them after the latest version on
+   `main`. CI refuses an edit, rename or deletion of a migration already on `main`
    ([why](docs/conventions/database.md#writing-a-new-migration)). Name the version in the pull
    request description. A local `picsou-db` that already applied the old number refuses the
    renumbered file (checksum mismatch): `docker rm -f picsou-db` then `make db` starts it over,
    and **deletes its data and its generated `CRYPTO_ENCRYPTION_KEY`**. Dump what you need first
    (`pg_dump`) and keep the key (`docker exec picsou-db printenv PICSOU_DEV_CRYPTO_ENCRYPTION_KEY`),
    because encrypted credentials in a dump cannot be read without it.
-7. **`CHANGELOG.md`**: one entry under `[Unreleased]` of the target branch for a user-visible
-   change, written as the last step, after your final sync with that branch, so it rarely conflicts. When it does (every pull
-   request appends to the same place), keep both entries. The same goes for the table in
-   [`docs/INDEX.md`](docs/INDEX.md).
+7. **Changelog**: a user-visible change needs a [`changelog.d/`](changelog.d/README.md)
+   fragment, whatever its type (a `perf` or `refactor` that users notice included). CI checks
+   only a `feat` or `fix` that changes `frontend/src` or `backend-rs/src` outside tests, so for
+   the other types the reviewer checks it. When the table in [`docs/INDEX.md`](docs/INDEX.md) conflicts, keep both rows.
 8. **No stacked pull requests** (one branch built on another open pull request) unless the
    maintainer agreed. A squash merge rewrites the lower pull request, and the upper one then
-   conflicts in every file they share. If you do stack: base the upper pull request on the target branch
-   and say which one must merge first. After the lower one is squash-merged, move yours onto
-   the target branch with `git rebase --onto origin/<target branch> <last commit of the lower branch> <your branch>`
-   and `git push --force-with-lease`.
+   conflicts in every file they share. If you do stack: base the upper pull request on `main` and
+   say which one must merge first. After the lower one is squash-merged, move yours onto `main`
+   with `git rebase --onto origin/main <last commit of the lower branch> <your branch>` and
+   `git push --force-with-lease`.
 9. **Bank connectors** (`services/*-auth`, adapters, importers): use synthetic fixtures only.
    Never commit or paste a real account number, IBAN, balance, name, session, cookie, token,
    screenshot, HAR or log from a real account, in the code, the tests, the description or the
@@ -325,9 +294,10 @@ the checklist below.
 
 ### Contributing with a coding agent
 
-Most pull requests here are written with a coding agent. The agent reads
-[`AGENTS.md`](AGENTS.md), which points back to this page; the loop below is what makes its output
-reviewable. You stay responsible for every line you push.
+Most pull requests here are written with a coding agent. Read [`AI_POLICY.md`](AI_POLICY.md)
+before opening an AI-assisted pull request (disclosure, prior issue agreement for first-time
+feature pull requests, and bank-data rules). The loop below is what makes its output reviewable. You stay
+responsible for every line you push.
 
 - **Settle the design before the code.** Have the agent interview you about the plan (inputs,
   edge cases, what is out of scope) until no decision is left implicit, then write the decisions
@@ -337,13 +307,13 @@ reviewable. You stay responsible for every line you push.
 - **Fix the whole bug class**, not the reported line: search for the same pattern elsewhere in
   the diff and the codebase, and cover each fixed instance with a test.
 - **Self-review loop, before opening and after every push.** Run a reviewer agent on the full
-  diff against the branch you target (for example Claude Code's `/code-review`, or any other reviewer you
+  diff against `main` (for example Claude Code's `/code-review`, or any other reviewer you
   trust), fix what it reports, and run it again until it reports no blocking issue. Treat
   CodeRabbit the same way: answer or fix every thread before requesting the maintainer. Put what
   the loop found in the pull request description.
 - **Do not weaken a rule to pass.** If a lint, test or convention gets in the way, say so in the
-  description instead of editing the rule in the same diff
-  ([`docs/CODING_RULES.md`](docs/CODING_RULES.md), rule 0).
+  description instead of editing the rule in the same diff: a rule change is a pull request of
+  its own.
 
 Optional, open-source tools that fit this loop. They are recommendations, not requirements:
 
@@ -358,8 +328,8 @@ If you used them, list them in the pull request description.
 
 ### Opening the pull request
 
-- Fork, branch from the release branch you target (see [Release branches](#release-branches)
-  and [Conventions](#conventions) for names), open it against that branch.
+- Fork, branch from `main` (see [Releases](#releases) and [Conventions](#conventions) for names),
+  and open the pull request against `main`.
 - Fill in the [template](.github/PULL_REQUEST_TEMPLATE.md): *what* and *why*, the issue it
   closes, what you tested, and what a self-review found.
 

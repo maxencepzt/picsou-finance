@@ -6,11 +6,30 @@
 
 Track bank accounts, brokerage, crypto, and net worth — all in one place.
 
+[![macOS (Apple Silicon)](https://img.shields.io/badge/Download-macOS%20%28Apple%20Silicon%29-2563eb?style=for-the-badge)](https://github.com/Cloeille/picsou-finance/releases/latest/download/Picsou-macOS-arm64.dmg)
+[![Windows](https://img.shields.io/badge/Download-Windows-2563eb?style=for-the-badge)](https://github.com/Cloeille/picsou-finance/releases/latest/download/Picsou-Windows-x64.exe)
+[![Linux](https://img.shields.io/badge/Download-Linux-2563eb?style=for-the-badge)](https://github.com/Cloeille/picsou-finance/releases/latest/download/Picsou-Linux-x64.AppImage)
+
 [![License: Apache 2.0 + Commons Clause](https://img.shields.io/badge/License-Apache%202.0%20%2B%20Commons%20Clause-blue.svg)](LICENSE)
 
-[Getting started](#getting-started) · [Screenshots](#screenshots) · [Features](#features) · [Another machine](#another-machine) · [Development](#development) · [Security](SECURITY.md)
+[Download](#desktop-app) · [Getting started](#getting-started) · [Screenshots](#screenshots) · [Features](#features) · [Another machine](#another-machine) · [Development](#development) · [Security](SECURITY.md)
 
 </div>
+
+---
+
+## Desktop app
+
+Picsou is a personal finance dashboard. It shows your bank accounts, investments, crypto, real estate and net worth in one place. The desktop app is the simplest way to use it. It installs like any other program, with no Docker, no server and no terminal.
+
+- **Your data on your computer.** Picsou stores it in a local database on your machine. No online account is needed.
+- **Your banks in the app.** The bank connections run inside the app. Some of them use a browser component of about 150 MB, which the app downloads once in the background after the first launch.
+- **Automatic updates.** The app checks for new versions in the background. You install them from the tray menu.
+- **First launch.** The installers are not signed yet, so macOS Gatekeeper or Windows SmartScreen asks you to confirm the first launch. The [opening guide](docs/features/desktop-app.md#opening-the-unsigned-desktop-app-macos-gatekeeper--windows-smartscreen) shows each step.
+
+Use the download buttons above for macOS on Apple Silicon (Intel Macs are not supported), Windows 64-bit, or Linux x86_64 (AppImage).
+
+The desktop app serves one computer. For a family server, or to reach Picsou from your phone and other devices, [self-host it with Docker](#getting-started).
 
 ---
 
@@ -27,15 +46,15 @@ Track bank accounts, brokerage, crypto, and net worth — all in one place.
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/dashboard.png" alt="Picsou dashboard with total net worth, the net worth history chart and the account distribution donut" width="100%">
+  <img src="docs/screenshots/dashboard.png" alt="Picsou dashboard with total net worth, the net worth history chart, the account distribution donut and the real estate summary" width="100%">
 </p>
 
 <p align="center">
+  <img src="docs/screenshots/budget-recurring.png" alt="Budget page, Recurring tab, showing monthly recurring spending and income, the next 30 days and the list of subscriptions" width="49%">
   <img src="docs/screenshots/analysis-diversification.png" alt="Analysis page, Diversification tab in the compartments view, showing sector and geographic treemaps" width="49%">
-  <img src="docs/screenshots/analysis-projection.png" alt="Analysis page, Projection tab, showing the 20-year net worth projection with four scenarios" width="49%">
 </p>
 
-<p align="center"><sub>The dashboard, then the Analysis page: diversification by sector and region, and the net worth projection. Taken in demo mode: every figure is fictional. The interface is shown in French and is also available in English, German and Spanish.</sub></p>
+<p align="center"><sub>The dashboard, then the recurring payments in the Budget page and the diversification by sector and region in the Analysis page. Taken in demo mode: every figure is fictional. The interface is shown in French and is also available in English, German and Spanish.</sub></p>
 
 ---
 
@@ -45,9 +64,9 @@ Track bank accounts, brokerage, crypto, and net worth — all in one place.
 - **Bank sync** — Enable Banking (PSD2/OAuth, 2000+ EU banks) and SimpleFIN (setup token, mostly US banks via SimpleFIN Bridge). Wise jars through a Wise personal API token.
 - **BoursoBank** — Current accounts, livrets and the PEA/CTO with its cash and positions, via a local read-only sidecar. Reaches the securities account PSD2 cannot.
 - **La Banque Postale** — Current account and livrets (Livret A, LDDS, LEP) via a local sidecar, replacing Enable Banking for this bank.
-- **Brokerage sync** — Trade Republic via WebSocket or CSV import, and Bourse Direct PEA/CTO positions via a local read-only sidecar
+- **Brokerage sync** — Trade Republic (WebSocket or CSV import), Bourse Direct (PEA/CTO positions via a local read-only sidecar), DEGIRO (open positions and cash via a local read-only sidecar or native Rust connector), and Interactive Brokers / IBKR (open positions only for now via the read-only Flex Web Service, no sidecar; trade history is [#863](https://github.com/Cloeille/picsou-finance/issues/863))
 - **Employee savings** — Amundi Épargne Salariale plans (PEE/PEG, PERCO, PER) and their FCPE lines, via a local read-only sidecar
-- **Crypto** — Binance and Meria exchange sync, on-chain BTC/ETH/SOL address tracking
+- **Crypto** — Binance, Meria and OKX exchange sync, on-chain BTC/ETH/SOL address tracking
 - **Live prices** — CoinGecko (crypto), Yahoo Finance (stocks/ETFs)
 - **Real estate** — Automatic monthly valuation of French property from open data (DGFiP transactions via Cerema, IGN geocoding, INSEE price index). No API key, no subscription. Ownership shares between family members, mortgages linked to the property they finance, and gross/net property equity.
 - **Security insight** — Per-holding asset-type detection and ETF composition (top holdings, country & sector breakdowns) in the holding detail modal
@@ -64,8 +83,8 @@ Track bank accounts, brokerage, crypto, and net worth — all in one place.
 
 ```
 ┌──────────────────┐     ┌───────────────────────┐     ┌────────────┐
-│  React Frontend  │────▶│  Spring Boot Backend   │────▶│ PostgreSQL │
-│   (Vite/Bun)     │◀────│     (Tomcat :8080)     │     │  (:5432)   │
+│  React Frontend  │────▶│     Rust Backend       │────▶│ PostgreSQL │
+│   (Vite/Bun)     │◀────│      (Axum :8080)      │     │ or SQLite  │
 └──────────────────┘     └───────────┬────────────┘     └────────────┘
                                      │
                       ┌──────────────┼──────────────┬──────────────┐
@@ -80,17 +99,19 @@ Modules, data flows and key constraints: [docs/ARCHITECTURE.md](docs/ARCHITECTUR
 
 | Layer | Technology |
 |-------|-----------|
-| Backend | Java 21, Spring Boot 3.5, Maven |
+| Backend | Rust (Axum, Tokio, sqlx) |
 | Frontend | React 19, TypeScript 5.9, Vite 8, Tailwind v4, Bun |
-| Database | PostgreSQL 16, Flyway |
-| Runtime | Docker (one non-root Spring Boot process) |
+| Database | PostgreSQL 16, or embedded SQLite (desktop app, single-container Docker) |
+| Runtime | Docker (one non-root process), or the desktop app (Tauri) |
 
 ## Getting started
+
+> Want the desktop app instead of Docker? See [Desktop app](#desktop-app).
 
 ### Prerequisites
 
 - [Docker](https://docs.docker.com/get-docker/) & Docker Compose v2.17+ (v2.33+ to build the sidecars from source with `--build`)
-- (Optional) An [Enable Banking](https://enablebanking.com/) account for bank sync
+- (Optional) An [Enable Banking](https://enablebanking.com/) account for bank sync (in restricted mode, link each bank's accounts in the Enable Banking Control Panel before adding that bank in Picsou)
 
 ### 1. Clone
 
@@ -169,6 +190,65 @@ to rehearse migrations on a restored backup, migrate the live database, and veri
 before declaring the release ready. Keep Flyway enabled; a historical
 `SPRING_FLYWAY_ENABLED=false` workaround is not a migration strategy.
 
+### 2b. Single-Container SQLite Mode (optional, no PostgreSQL)
+
+Want the lightest possible self-hosted setup with a single container and a single `/data` volume? Picsou can run directly on an embedded SQLite database (`DATABASE_URL=sqlite:///data/picsou.db`) instead of PostgreSQL, with the 6 pure-HTTP bank connectors compiled natively in-process (`APP_NATIVE_SIDECARS=true`):
+
+```bash
+docker compose -f docker/compose.sqlite.yml pull
+docker compose -f docker/compose.sqlite.yml up -d
+```
+
+Or without Compose, as a single `docker run`:
+
+```bash
+docker run -d --name picsou --restart unless-stopped \
+  -p 8080:8080 \
+  -e DATABASE_URL=sqlite:///data/picsou.db \
+  -e APP_NATIVE_SIDECARS=true \
+  -v picsou_data:/data \
+  ghcr.io/cloeille/picsou-finance:latest
+```
+
+Everything persists under `/data` (`picsou.db`, `.secrets/`, and `keys/`).
+
+`APP_NATIVE_SIDECARS=true` only covers the 6 pure-HTTP connectors (`bourso`, `cic`, `cmes`, `degiro`, `natixis`, `sofidy`). Browser-based connectors — including **Trade Republic** (`tr`, Chromium) — are **not** covered by `APP_NATIVE_SIDECARS=true` and run as opt-in sidecar containers behind Compose profiles in `docker/compose.sqlite.yml`:
+
+- **Chromium profiles:** `amundi`, `banque-populaire`, `bourse-direct`, `caisse-epargne`, `corum`, `fortuneo`, `lbp`, `tr` (Trade Republic)
+- **Camoufox profiles:** `amex`, `bnp`, `revolut`
+
+To enable one or more browser connectors on SQLite (or `all-connectors` for all 11), set `COMPOSE_PROFILES` and `APP_SIDECAR_API_KEY` in `docker/.env` before pulling and starting:
+
+```bash
+[ -f docker/.env ] || cp docker/.env.example docker/.env
+grep -q '^COMPOSE_PROFILES=' docker/.env || printf '\nCOMPOSE_PROFILES=%s\n' tr >> docker/.env
+grep -q '^APP_SIDECAR_API_KEY=' docker/.env || printf '\nAPP_SIDECAR_API_KEY=%s\n' "$(openssl rand -base64 32)" >> docker/.env
+docker compose -f docker/compose.sqlite.yml pull
+docker compose -f docker/compose.sqlite.yml up -d
+```
+
+PostgreSQL (`docker/docker-compose.yml` and the Helm chart) remains the default for multi-member deployments and the bundled Caddy `tls` profile.
+
+> [!TIP]
+> **Opting into native connectors on PostgreSQL / Helm:** The 6 pure-HTTP Python sidecars (`bourso-auth`, `cic-auth`, `cmes-auth`, `degiro-auth`, `natixis-auth`, `sofidy-auth`) are deprecated and scheduled for removal in the next release. Docker Compose users can opt into the in-process Rust implementations today by setting `APP_NATIVE_SIDECARS=true` in `docker/.env`; Helm users can set `nativeSidecars: true` in `charts/picsou/values.yaml`. Explicit `<BANK>_AUTH_URL` variables continue to take precedence when set.
+
+#### Backing up SQLite
+
+SQLite runs in WAL mode (`picsou.db`, `picsou.db-wal`, `picsou.db-shm`). **Never hot-copy `/data/picsou.db` with `cp` or `tar` while the container is running**: copying a live WAL database mid-write can produce an inconsistent or corrupt backup.
+
+Choose one of two safe methods (and always back up `/data/.secrets/` alongside the database so stored bank sessions and API keys remain decryptable):
+
+1. **Online backup (no downtime)** using SQLite's backup API:
+   ```bash
+   sqlite3 /path/to/data/picsou.db ".backup '/path/to/backups/picsou.db'"
+   ```
+2. **Cold backup (brief stop)** for named Docker volumes:
+   ```bash
+   docker compose -f docker/compose.sqlite.yml stop app
+   # Copy /data/picsou.db (plus -wal / -shm if present) and /data/.secrets/
+   docker compose -f docker/compose.sqlite.yml start app
+   ```
+
 ### 3. HTTPS (decide before the first launch)
 
 **Required for bank sync.** Enable Banking rejects plain-HTTP callback URLs for PRODUCTION
@@ -237,7 +317,9 @@ setup wizard. It reads your browser's origin, so the callback URL, allowed origi
 flag all land on the HTTPS values with nothing to type.
 
 Finally, register `https://picsou.example.com/sync/callback` in the Enable Banking portal — it must
-match byte-for-byte, or auth initiation fails with `REDIRECT_URI_NOT_ALLOWED`.
+match byte-for-byte, or auth initiation fails with `REDIRECT_URI_NOT_ALLOWED`. If your Enable
+Banking application is in restricted mode ("Activate by linking accounts"), also link each bank's
+accounts in the Enable Banking Control Panel before adding that bank in Picsou.
 
 #### 3c. No domain? Trust the internal CA
 
@@ -300,7 +382,7 @@ curl -sI https://picsou.example.com/ | grep -i strict-transport
 
 Exactly one `Strict-Transport-Security` line when enabled, none when disabled.
 
-In this image Spring Boot is the only emitter, gated by `HSTS_ENABLED`, and it sends the header
+In this image the backend is the only emitter, gated by `HSTS_ENABLED`, and it sends the header
 once on every response over HTTPS. To check the backend without the proxy in front, ask it
 directly from inside the container (`curl` is in the base image). The backend applies
 `X-Forwarded-Proto` from any peer, so the loopback request below counts as HTTPS; it prints one
@@ -392,7 +474,9 @@ cp docker/.env.example docker/.env
 
 | Variable | When to set | Description |
 |----------|-------------|-------------|
+| `DATABASE_URL` | Embedded SQLite or custom DB URI | `sqlite:///data/picsou.db` for single-container embedded SQLite mode, or a `postgres://` / `postgresql://` URL. Takes precedence over `SPRING_DATASOURCE_URL` |
 | `COMPOSE_PROFILES` | To enable connectors or TLS | Comma-separated connector profiles (`bourso,revolut`), optionally including `tls`, or `all-connectors`. Empty: app and database only |
+| `APP_NATIVE_SIDECARS` | Skip Python containers for 6 banks | `true` runs BoursoBank, CIC, CMES, DEGIRO, Natixis and Sofidy natively in-process in Rust without starting their Python sidecars (defaults to `false` in `docker-compose.yml`, `true` in `compose.sqlite.yml`). Does not cover browser-based connectors (Chromium/Camoufox, including Trade Republic) |
 | `APP_SIDECAR_API_KEY` | When a connector is enabled | `openssl rand -base64 32`. Shared by the app and every enabled `*-auth` sidecar; recreate them together after a rotation |
 | `POSTGRES_PASSWORD` | Before the first start | Strong random password, shared by the app and PostgreSQL (default `picsou`) |
 | `JWT_SECRET` | Override auto-gen | `openssl rand -base64 48` |
@@ -462,7 +546,7 @@ Git holds the code, not your data or keys. To move an install, copy the Docker v
 
 Contributions are welcome: bug fixes, features, translations or documentation. Commands, conventions,
 the HTTPS dev certificate and the pull-request checklist are in [CONTRIBUTING.md](CONTRIBUTING.md).
-Keep pull requests to one concern and about 600 changed lines, synced with the release branch they target and green before review;
+Keep pull requests to one concern and about 600 changed lines, synced with `main` and green before review;
 open an issue first for a feature or a new bank connector.
 CI is described in [docker-deployment.md](docs/features/docker-deployment.md#pulling-from-ghcr).
 

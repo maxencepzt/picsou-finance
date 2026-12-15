@@ -79,7 +79,7 @@ app:
     # HSTS_ENABLED: "true"          # only with a publicly trusted certificate
     # APP_UPDATE_CHECK_ENABLED: "false"
     # APP_TELEMETRY_DSN: ""
-    # One exact IPv4 address Tomcat trusts for X-Forwarded-For (ADR 2026-10-31,
+    # One exact IPv4 address the backend trusts for X-Forwarded-For (ADR 2026-10-31,
     # trusted proxy client addresses). Set it only when the ingress controller
     # reaches the app from a single stable address; see the chart README.
     # PICSOU_PROXY_IP: 10.0.0.10
@@ -127,14 +127,15 @@ app:
     port: 8080
     annotations: {}
 
+  # One native process: about 10 MiB resident at rest. The limit leaves room for large imports and exports.
   resources:
     requests:
-      cpu: 200m
-      memory: 768Mi
+      cpu: 100m
+      memory: 128Mi
     limits:
-      memory: 1536Mi
+      memory: 512Mi
 
-  # The image runs one Java process as uid/gid 1000. fsGroup hands the /data volume to that group
+  # The image runs one process as uid/gid 1000. fsGroup hands the /data volume to that group
   # at mount time; OnRootMismatch skips the recursive change once ownership is right. A volume
   # whose storage driver ignores fsGroup (some NFS/CIFS) must be made writable for uid 1000
   # outside the cluster.
@@ -144,14 +145,19 @@ app:
     runAsGroup: 1000
     fsGroup: 1000
     fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
   securityContext:
     allowPrivilegeEscalation: false
+    capabilities:
+      drop:
+        - ALL
 
   # Liveness and startup use /actuator/health/liveness, which ignores the database: once the app
   # has started, an outage must not restart it in a loop. Flyway runs during startup, so a
-  # database that is unreachable then fails startup, the JVM exits and the kubelet restarts the
+  # database that is unreachable then fails startup, the process exits and the kubelet restarts the
   # container (with back-off). Readiness uses /actuator/health, which covers the database and
-  # holds traffic back until it is up. The startup probe gives the JVM and Flyway five minutes
+  # holds traffic back until it is up. The startup probe gives the migrations five minutes
   # (30 x 10 s) before liveness starts; the kubelet restarts a container that is still not live
   # after that, as it restarts one that exits.
   startupProbe:
@@ -209,10 +215,10 @@ migrationJob:
   activeDeadlineSeconds: 1800
   resources:
     requests:
-      cpu: 100m
-      memory: 384Mi
+      cpu: 50m
+      memory: 64Mi
     limits:
-      memory: 768Mi
+      memory: 256Mi
 
 # ── Exposure ───────────────────────────────────────────────────────────────
 #
@@ -291,6 +297,13 @@ sidecarDefaults:
   tolerations: []
   affinity: {}
 
+# Run the 6 pure-HTTP bank connectors (bourso-auth, cic-auth, cmes-auth,
+# degiro-auth, natixis-auth, sofidy-auth) natively in-process in the app
+# container (sets APP_NATIVE_SIDECARS="true" and skips deploying those 6
+# deprecated Python sidecar pods). Stays false by default until the next
+# release; explicit app.env.<BANK>_AUTH_URL overrides still take precedence.
+nativeSidecars: false
+
 sidecars:
   tr-auth:
     enabled: true
@@ -300,6 +313,10 @@ sidecars:
     enabled: true
     urlEnv: REVOLUT_AUTH_URL
     port: 8002
+    # Runs Xvfb + Camoufox/Firefox via sidecar-camoufox; sharing the process
+    # namespace makes the pause container PID 1 so orphaned browser processes
+    # are reaped (matching amex-auth and bnp-auth).
+    shareProcessNamespace: true
     podSecurityContext:
       # The PVC hides the image's chown; Kubernetes grants this supplemental group write access.
       fsGroup: 1000
@@ -342,6 +359,11 @@ sidecars:
     enabled: true
     urlEnv: LBP_AUTH_URL
     port: 8001
+    # Emergency pins when the bank rotates its CloudFront distributions faster
+    # than a release (comma-separated, empty by default: unknown distributions
+    # are auto-admitted on first sight).
+    env:
+      LBP_EXTRA_CDN_HOSTS: ""
   bourse-direct-auth:
     enabled: true
     urlEnv: BOURSE_DIRECT_AUTH_URL
@@ -358,6 +380,18 @@ sidecars:
     enabled: true
     urlEnv: CORUM_AUTH_URL
     port: 8001
+  bricks-auth:
+    enabled: true
+    urlEnv: BRICKS_AUTH_URL
+    port: 8001
+    # Camoufox, like amex-auth: the pause container as PID 1 reaps orphaned browser processes.
+    shareProcessNamespace: true
+  premiere-brique-auth:
+    enabled: true
+    urlEnv: PREMIERE_BRIQUE_AUTH_URL
+    port: 8001
+    # Camoufox, like amex-auth: the pause container as PID 1 reaps orphaned browser processes.
+    shareProcessNamespace: true
   sofidy-auth:
     enabled: true
     urlEnv: SOFIDY_AUTH_URL
@@ -370,6 +404,23 @@ sidecars:
     # reaped. Sharing the process namespace makes the pause container PID 1,
     # which does the same.
     shareProcessNamespace: true
+    # Compose sets `shm_size: 512m`: Firefox crashes on the 64 MB /dev/shm default.
+    # An in-memory emptyDir mounted on /dev/shm gives it the same room. It counts
+    # against the container memory limit.
+    shm:
+      sizeLimit: 512Mi
+    podSecurityContext:
+      # The PVC hides the image's chown; Kubernetes grants this supplemental group write access.
+      fsGroup: 1000
+    # Firefox profiles: they keep AMEX's trusted-device cookie between logins.
+    persistence:
+      enabled: true
+      mountPath: /data
+      existingClaim: ""
+      storageClass: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 1Gi
   degiro-auth:
     enabled: true
     urlEnv: DEGIRO_AUTH_URL
@@ -390,7 +441,7 @@ sidecars:
 # Any sidecar entry also accepts: image.repository (default
 # <global.imageRepository>/<sidecar>), image.tag, image.pullPolicy,
 # resources, env (map), extraEnv, podAnnotations, nodeSelector, tolerations,
-# affinity, podSecurityContext, securityContext, persistence, shareProcessNamespace,
+# affinity, podSecurityContext, securityContext, persistence, shm.sizeLimit, shareProcessNamespace,
 # readinessProbe and livenessProbe, overriding sidecarDefaults.
 
 # ── PostgreSQL ─────────────────────────────────────────────────────────────
@@ -446,9 +497,19 @@ externalDatabase:
 # ── Network policies ───────────────────────────────────────────────────────
 #
 # Mirrors the Compose isolation: only the app may reach the sidecars and the
-# database. Sidecars keep unrestricted egress, they talk to the providers.
+# database. Sidecars keep unrestricted egress, they talk to the providers,
+# except amex-auth (see amexEgress).
 networkPolicy:
   enabled: true
+  # amex-auth runs a Firefox a card member drives: it gets DNS and public HTTPS
+  # only. Private, link-local (cloud metadata included), CGNAT and loopback
+  # ranges are blocked, which covers the usual pod and service CIDRs. Add yours
+  # to extraBlockedCidrs when they are public or outside those ranges.
+  amexEgress:
+    enabled: true
+    # Namespace of the cluster DNS (kube-system, openshift-dns, ...).
+    dnsNamespace: kube-system
+    extraBlockedCidrs: []
   # Peers allowed to reach the app on its HTTP port (typically the ingress
   # controller's namespace). Empty leaves the app unrestricted.
   appIngressFrom: []

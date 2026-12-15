@@ -4,13 +4,11 @@
 *.log
 .env
 .env.*
-backend/target/
-backend/.mvn/
-backend/mvnw*
+backend-rs/target/
+desktop/
 frontend/node_modules/
 frontend/dist/
 frontend/.vite/
-frontend/CLAUDE.md
 docs/
 e2e/
 secrets/

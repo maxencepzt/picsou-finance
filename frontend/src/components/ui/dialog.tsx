@@ -45,23 +45,36 @@ function DialogOverlay({
   )
 }
 
+// Width tiers callers can ask for (upstream 5ffc9df9); without one the fork's default width applies.
+const DIALOG_SIZE_CLASSES = {
+  sm: "sm:max-w-md",
+  md: "sm:max-w-lg",
+  lg: "sm:max-w-2xl",
+} as const
+
+export type DialogSize = keyof typeof DIALOG_SIZE_CLASSES
+
 function DialogContent({
   className,
   children,
   showCloseButton = true,
+  size,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean
+  size?: DialogSize
 }) {
   return (
     <DialogPortal>
       <DialogOverlay />
       <DialogPrimitive.Content
         data-slot="dialog-content"
+        data-size={size}
         className={cn(
           // grid-cols-1 + *:min-w-0 stop a long unbroken string (an IBAN) from widening the grid
           // track past max-w; max-h + overflow-y keep a tall form inside the viewport.
           "fixed top-1/2 left-1/2 z-50 grid max-h-[calc(100dvh-2rem)] w-full max-w-[calc(100%-2rem)] -translate-x-1/2 -translate-y-1/2 grid-cols-1 gap-4 overflow-x-hidden overflow-y-auto overscroll-contain rounded-xl *:min-w-0 bg-popover p-4 text-xs/relaxed text-popover-foreground ring-1 ring-foreground/10 duration-100 outline-none sm:max-w-sm data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95",
+          size && DIALOG_SIZE_CLASSES[size],
           className
         )}
         {...props}

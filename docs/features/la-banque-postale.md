@@ -1,8 +1,12 @@
 # Feature: La Banque Postale sync (sidecar, replaces Enable Banking)
 
-> Last updated: 2026-11-06
+> Last updated: 2026-12-14
 > Status: 🟢 **Live-validated by the author on a test stack; the maintainer's
-> live run is still pending.** The backend contract, storage, adapter, sync
+> live run is still pending.** In November 2026 the bank moved its login to a
+> new app that shows the strong-authentication screens in place; see
+> [the new login app](#the-digital-authentification-app-2026-11). A live run on
+> 2026-11-22 through that app imported the accounts and their transactions.
+> The backend contract, storage, adapter, sync
 > service and REST endpoints are in place. `services/lbp-auth`
 > runs the login in headless Chromium (base `chromium`) so the bank's anti-fraud
 > scripts set `iscdName`; the keypad is clicked in that browser and the digits
@@ -78,7 +82,8 @@ bank-specific.
 
 ### Normalized snapshot
 
-`POST /accounts` answers `{accounts, unsupported}`. Each account carries:
+`POST /accounts` answers `{accounts, unsupported}` with an optional replacement
+`sessionState` when the bank changes an existing cookie. Each account carries:
 
 | Field | Meaning |
 |---|---|
@@ -89,7 +94,7 @@ bank-specific.
 | `currency` | `EUR` only |
 | `iban` | Never persisted by the backend |
 | `ceiling`, `remainingDepositCapacity`, `fillingRatio` | Reserved: the sidecar never sends them today, the backend ignores them |
-| `cardNature`, `parentExternalId`, `nextDueDate` | Cards only (`parentExternalId` reserved: never sent, never persisted) |
+| `cardNature`, `parentExternalId`, `nextDueDate` | Cards only (`parentExternalId` reserved: never sent, never persisted). An `IMMEDIATE_DEBIT` card's lines are left out of the budget on every sync that also wrote a current account (any one: the bank never says which account a card draws on), from the latest of those accounts' oldest synced rows on, recomputed both ways each time; the rule is shared with Enable Banking (#667, see [Bank sync](./bank-sync.md#account-type-detection)) |
 | `transactions` | `{externalId, date, dueDate, amount, currency, label, typeCode}` |
 | `snapshotComplete` | The sidecar read the whole account, not a partial page |
 
@@ -126,6 +131,43 @@ page's `URL_AF_POLLING` every 3 s until the bank redirects. No SMS path was
 observed, but an additive `/otp` step could be added without changing the rest
 of the contract.
 
+#### The digital-authentification app (2026-11)
+
+`identif.ea?origin=particuliers` now lands on
+`/auth/digital-authentification/connexion`, an Angular app. The field ids the
+sidecar uses are unchanged (`#identifiant`, the `data-tb-cvd-id='password'`
+keypad, `#btnConfirmer`), so `/initiate` kept working; what changed is the
+submit. The app checks the password over XHR
+(`/auth/api/mdp/mdp-courant/valider`, then
+`/auth/api/connexion/determiner-eligibilite`) and **keeps the URL**:
+
+- a refused password or any error routes to `/message/<code>` in the app;
+  `0x132120c8` is the refused password, as on the old `message.html` page, and
+  maps to `INVALID_CREDENTIALS`;
+- a trusted device redirects through `/auth/routing/connexion/session` into the
+  client area (`/keypad` waits for the URL to leave that route before
+  classifying the page);
+- a new device gets the *Pour plus de sécurité* notice **in place**
+  (`hj9-authentification-forte-information`). Its **Continuer** mounts
+  `hj9-terminal-confiance`, which creates the transaction
+  (`/auth/api/af/transaction`) that sends the mobile notification, then renders
+  the approval screen (`hj9-authentification-terminal-confiance`) that polls
+  `/auth/api/af/transaction/verifier` every 3 s. On approval the app redirects
+  through `/auth/routing/connexion/session` into the client area.
+
+`/keypad` waits up to 15 s for one of: a URL change, the notice or the approval
+screen. It clicks the notice's **Continuer**, then waits up to 30 s for the
+approval screen (`hj9-authentification-terminal-confiance`, rendered once the
+transaction exists) before answering `APPROVAL_PENDING`. The SMS code
+(`hj9-authentification-numero-securise`), Certicode Plus and keypad re-entry
+screens have no flow: they fail with `UPSTREAM_UNAVAILABLE` and the screen's
+component name in the log. `/complete` accepts the old synthesis URLs or, once
+the URL has left `/auth/`, a page carrying the logged-in markers (*Se
+déconnecter*, *Mon profil*); a `/message/<code>` route fails the approval. A
+login still stuck on the form logs `unexpected page path=… left_form=…` (the
+path only) before failing, so the next layout change shows where it stopped.
+The old `loginform` / `message.html` handling stays as a fallback.
+
 The backend can remember the **identifier** (10 digits) when the user ticks the
 box: it is encrypted with `CryptoEncryption` and returned to the form on the next
 login. The password and the keypad positions are still never stored; unticking
@@ -137,7 +179,7 @@ the box clears the remembered identifier on the next successful login.
 | `POST /keypad` | `{processId, positions}` | `{processId, status: "APPROVAL_PENDING"}` |
 | `POST /complete` | `{processId}` | `{sessionState}` |
 | `POST /token-check` | `{sessionState}` | `{ok, expiresIn}` |
-| `POST /accounts` | `{sessionState}` | `{accounts, unsupported}` |
+| `POST /accounts` | `{sessionState}` | `{accounts, unsupported, sessionState?}` or `{sessionState, collectionError}` |
 
 - Picsou never stores the password. The keypad labels and the clicked positions
   — together password-equivalent — are held only in transit and never logged or
@@ -171,6 +213,16 @@ the box clears the remembered identifier on the next successful login.
   `dqnjn206bwvk2` / `d2ydsn9mah1r4u.cloudfront.net` (anti-fraud `fruprem.js` /
   `loreo.js` scripts only). Nothing else is needed; anything else fails
   closed.
+- Since November 2026 the anti-fraud also loads from a third distribution
+  (`d21j9nkdg2p3wo.cloudfront.net`: scripts, XHR and subframes, auto-admitted)
+  and opens a subframe on `aweucn1.advanced-web-analytics.com`
+  (`/321226/peper.html`). That frame stays **blocked** (`hop blocked … frame=sub`
+  in the log): on 2026-11-22 the bank accepted the password and showed the
+  in-place notice with it blocked, and a full login on a recognized device
+  (no approval asked) imported the accounts. The only mobile approval seen so
+  far ran with the frame allowed. If a new-device approval fails while the log
+  shows `hop blocked … peper.html`, allowing that frame below the top-level
+  document is the first thing to try.
 
 ### Storage
 
@@ -184,14 +236,24 @@ always empty today). Deliberately no password or keypad-position column.
 
 A session the bank rejects (`SESSION_EXPIRED`) or that cannot be decrypted
 (`INVALID_SESSION_STATE`) becomes inactive and must be renewed by the user. A
-transient failure leaves it usable.
+transient failure leaves it usable. In particular, rate limits and outages
+during the session check report `UPSTREAM_UNAVAILABLE`.
+
+After parsing a summary or statement, the adapter can keep changed values for
+existing bank cookies with the same name, domain and path, including changes
+on the redirect chain of a successfully parsed statement. A later collection
+failure can return [only that renewal and the failure code](../decisions/2026-12-14-scheduled-sidecars.md).
+The backend saves the encrypted replacement for the same running session
+before importing balances. An invalid page cannot supply a renewal. An
+explicit expiry still requires a login. This does not extend an idle session.
 
 ### Sync semantics
 
 - `POST /api/lbp/sync` queues one sync (202); rate-limited like the other sync
-  endpoints. The daily 08:00 resync (`MemberSyncService`, source `lbp`, last in
-  `CANONICAL_ORDER`) queues a live session normally; an expired overnight
-  session reports `NEEDS_REAUTH`, not `FAILED`.
+  endpoints. Scheduled sync (source `lbp`) reports `NEEDS_REAUTH` immediately
+  if Picsou cannot decrypt the stored session. An active, readable session
+  returns `QUEUED`. If the bank then rejects it, the worker records
+  `SESSION_EXPIRED`. Subsequent runs report `NEEDS_REAUTH` until the user signs in again.
 - The sync fetches outside any transaction, validates the whole snapshot, then
   writes every account and its transactions in **one** transaction. One
   doubtful account refuses the whole import: a partial list never overwrites a
@@ -199,8 +261,9 @@ transient failure leaves it usable.
 - Transactions are upserted by `(account, externalId)`; rows are never deleted
   and manual rows are never touched.
 - A read that hits a transient bank page (`502 UPSTREAM_UNAVAILABLE`) is retried
-  **once** inside the sidecar, reusing the same cookie jar; a login step is never
-  retried. The retry logs the failing path and status, so a deterministic failure
+  **once** inside the sidecar, using the last verified cookies. Cookies from
+  the failing page are discarded. A login step is never retried.
+  The retry logs the failing path and status, so a deterministic failure
   stays diagnosable.
 - A soft-deleted account is skipped, not recreated.
 - The bank's `compte.numero` UUID changes at every login; accounts are keyed on
@@ -244,7 +307,8 @@ Two real sessions were captured (trusted device and new device):
 2. **Mobile approval** — only on a non-trusted device. Trusted device skips it.
    The bank first shows the *Pour plus de sécurité* notice; its **Continuer**
    button opens `cu=attenteAF`, which sends the notification. No SMS path
-   observed.
+   observed. Since November 2026 the same notice is rendered in place by the
+   new login app; see [the new login app](#the-digital-authentification-app-2026-11).
 3. **Account data** — server-rendered XHTML, no account JSON. Synthesis pages
    plus `init-releve_ccp` / `init-releve_cne`.
 4. **Anti-bot** — `fruprem.js` / `loreo.js` set a 52-character `iscdName`; no
@@ -256,10 +320,8 @@ Two real sessions were captured (trusted device and new device):
    minutes of inactivity (public guidance says ~5 min). A dead session requires
    a new login + A2F. This is the same model as Caisse d'Épargne: no keep-alive,
    the panel runs the first sync right after login, and a dead session asks for
-   a reconnect. The daily 08:00 resync includes La Banque Postale last: a live
-   session syncs normally, an expired overnight one reports `NEEDS_REAUTH` (not
-   `FAILED`), and the Sync-all modal routes the row to `/sync?tab=lbp` for a
-   manual login + mobile approval.
+   a reconnect. Once the worker records an overnight expiry, Sync all
+   routes the row to `/sync?tab=lbp` for a manual login and mobile approval.
 6. **Transaction history** — `init-releve_ccp` returns about 90 days;
    `telechargementMouvements.ea` is the export path; the `relevePdf` history
    holds monthly statements.
@@ -271,29 +333,29 @@ layer is `httpx` cookie replay.
 
 **Backend**
 
-- `adapter/LbpAdapter.java` — concrete sidecar client (no port: one
+- `backend-rs/src/connectors/lbp/sync.rs` — concrete sidecar client (no port: one
   implementation, one caller), normalized snapshot and nested records, no retry,
   redacted request bodies.
-- `adapter/sidecar/SidecarBank.java` — `LBP` declares the label, the `lbp-auth`
+- `backend-rs/src/ledger/sidecar.rs` — `LBP` declares the label, the `lbp-auth`
   service and the codes La Banque Postale may store.
-- `model/LbpSession.java`, `model/LbpSyncStatus.java`,
-  `repository/LbpSessionRepository.java`, `config/LbpSyncRecovery.java`,
-  `config/SyncExecutorConfig.java` (`lbpSyncExecutor`), migrations
+- `backend-rs/src/connectors/lbp/session.rs`, `LbpSyncStatus.java`,
+  `backend-rs/src/connectors/lbp/session.rs`, `backend-rs/src/jobs/startup.rs`,
+  `backend-rs/src/connectors/sidecar/jobs.rs` (`lbpSyncExecutor`), migrations
   `V143__lbp_session.sql` and `V144__lbp_saved_identifier.sql`.
-- `service/LbpSyncService.java` — validates the whole snapshot, then writes every
+- `backend-rs/src/connectors/lbp/sync.rs` — validates the whole snapshot, then writes every
   account and its transactions in one transaction; maps `kind` to
   `AccountType` directly, stores the optional encrypted identifier and asks
   `SavingsAutoConfigService` for the regulated-livret defaults.
-- `service/SavingsAutoConfigService.java` — creates the Livret A / LDDS / LEP
+- `backend-rs/src/wealth/savings/mod.rs` — creates the Livret A / LDDS / LEP
   savings config (rate, NET basis, legal ceiling) when the account has none.
-- `controller/LbpController.java` — `/api/lbp/auth/{initiate,keypad,complete}`,
+- `backend-rs/src/connectors/lbp/mod.rs` — `/api/lbp/auth/{initiate,keypad,complete}`,
   `/sync`, `/status`, `/session`, with strict bodies and per-IP buckets.
 - Shared-service wiring, like CIC: deleting the last `lbp_*` account clears the
   session (and the optionally remembered identifier) through
   `AccountConnectionService`; `SyncStatusService` reports the `lbp` line
-  (`SESSION_EXPIRED` and `INVALID_CREDENTIALS` read as `NEEDS_REAUTH`);
-  `SourceSyncResult` classifies the same two codes as `NEEDS_REAUTH`;
-  `MemberSyncService` runs `lbp` last in the sync order, queuing a live session
+  using the same classification as `SourceSyncResult`. The codes `SESSION_EXPIRED`,
+  `INVALID_SESSION_STATE` and `INVALID_CREDENTIALS` all report `NEEDS_REAUTH`.
+  `MemberSyncService` runs `lbp` in the sync order, queuing a live session
   and reporting an expired one without retrying; the MCP broker trigger covers
   it; the admin instance check probes `lbp-auth` (`sidecar-chromium` base) when
   its session table has a row.
@@ -320,8 +382,10 @@ layer is `httpx` cookie replay.
   two captures, with every value invented; used by the tests only.
 - Tests: the shared key contract, request validation, parsers and the
   `HttpxBankClient` login/approval/import flow through `httpx.MockTransport`
-  (30 cases), run in the published image like every other sidecar. The browser
-  login is exercised live only.
+  (30 cases), run in the published image like every other sidecar.
+  `test_spa_login.py` plays the new login app with a fake page (notice,
+  approval screen, `/message/<code>` routes, unsupported screens); the real
+  browser login is exercised live only.
 - Wired into Compose (`lbp` profile, `sidecar-chromium` base) and the Helm chart.
 
 **Frontend**
@@ -357,6 +421,13 @@ the write of the current account, a Livret A and a LEP with 27 transactions.
 A second sync 15 seconds later reused the stored cookies and returned the same
 three accounts. The session row was `SUCCESS` and active afterwards.
 
+The live run on 2026-11-22 went through the new login app: the in-place notice,
+the mobile approval (about 22 s) and the import of the accounts and their
+transactions. That run allowed the anti-fraud frame; the
+shipped code blocks it (see the host notes above). A second login five minutes later, on the same
+recognized device, skipped the approval and went straight to the synthesis.
+The 108 sidecar tests pass in the published image.
+
 ## Not in this slice
 
 - Automatic savings configuration for Livret Jeune, PEL, CEL and Compte sur
@@ -369,7 +440,7 @@ three accounts. The session row was `SUCCESS` and active afterwards.
 - Card, loan, life-insurance and PER parsing.
 - History beyond roughly 90 days: the export and the monthly PDFs are not
   parsed.
-- Scheduled automatic re-authentication: no credentials are stored, so an expired
+- Scheduled automatic re-authentication. Only the identifier can be remembered. An expired
   session can only be renewed by the user on the LBP tab. The scheduled and MCP
   syncs report it as `NEEDS_REAUTH` instead.
 - Enable Banking adoption/deduplication by IBAN.

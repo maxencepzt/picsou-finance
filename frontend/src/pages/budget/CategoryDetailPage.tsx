@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useParams } from 'react-router'
-import { useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ChevronRight, Receipt } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Skeleton } from '@/components/ui/skeleton'
@@ -62,13 +61,9 @@ export function CategoryDetailPage() {
   const logoUrlFor = useMerchantLogoUrl()
   const { data: categories } = useCategories()
   const categorizeMutation = useCategorize()
-  const qc = useQueryClient()
 
   function handleCategorize(txId: number, categoryId: number) {
-    categorizeMutation.mutate(
-      { id: txId, data: { categoryId, createRule: false } },
-      { onSuccess: () => qc.invalidateQueries({ queryKey: ['budget'] }) },
-    )
+    categorizeMutation.mutate({ id: txId, data: { categoryId, createRule: false } })
   }
 
   const backLink = (
@@ -81,7 +76,7 @@ export function CategoryDetailPage() {
     </Link>
   )
 
-  if (!Number.isFinite(id)) {
+  if (!Number.isSafeInteger(id) || id <= 0) {
     return (
       <div className="space-y-4">
         {backLink}

@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { useState } from 'react'
 import { describe, expect, it } from 'vitest'
@@ -48,5 +48,15 @@ describe('NumericInput', () => {
 
     expect(input).toHaveValue('-1234,56')
     expect(screen.getByTestId('parsed').textContent).toBe('-1234.56')
+  })
+
+  it('defaults to decimal inputMode and lets signed fields override it to text', () => {
+    const { rerender } = render(<NumericInput aria-label="amount" />)
+    expect(screen.getByLabelText('amount')).toHaveAttribute('inputmode', 'decimal')
+    expect(screen.getByLabelText('amount')).toHaveAttribute('type', 'text')
+
+    rerender(<NumericInput aria-label="amount" inputMode="text" type="number" />)
+    expect(screen.getByLabelText('amount')).toHaveAttribute('inputmode', 'text')
+    expect(screen.getByLabelText('amount')).toHaveAttribute('type', 'text')
   })
 })

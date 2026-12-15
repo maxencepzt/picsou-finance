@@ -1,26 +1,27 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Activity, BrainCircuit, Landmark, Plug, ShieldCheck, Users } from 'lucide-react'
+import { Activity, BrainCircuit, CalendarClock, Landmark, ShieldCheck, Users } from 'lucide-react'
 import { PageHeader } from '@/components/shared/PageHeader'
 import { LoadingSkeleton } from '@/components/shared/LoadingSkeleton'
+import { ErrorState } from '@/components/shared/ErrorState'
 import { ScrollStrip } from '@/components/shared/ScrollStrip'
 import { useAdminSettings } from '@/features/admin/hooks'
 import { cn } from '@/lib/utils'
 import { SecuritySection } from './sections/SecuritySection'
 import { EnableBankingSection } from './sections/EnableBankingSection'
 import { AiCategorizationSection } from './sections/AiCategorizationSection'
-import { IntegrationsSection } from './sections/IntegrationsSection'
 import { MembersSection } from './sections/MembersSection'
 import { AiActivitySection } from './sections/AiActivitySection'
 import { TelemetrySection } from './sections/TelemetrySection'
 import { EnableBankingDebugSection } from './sections/EnableBankingDebugSection'
+import { SyncScheduleSection } from './sections/SyncScheduleSection'
 
 const SECTIONS = [
   { id: 'members', labelKey: 'admin.members.title', icon: Users },
   { id: 'security', labelKey: 'admin.security.title', icon: ShieldCheck },
   { id: 'enable-banking', labelKey: 'admin.enableBanking.title', icon: Landmark },
+  { id: 'sync-schedule', labelKey: 'admin.syncSchedule.title', icon: CalendarClock },
   { id: 'ai', labelKey: 'admin.nav.ai', icon: BrainCircuit },
-  { id: 'integrations', labelKey: 'admin.integrations.title', icon: Plug },
   { id: 'telemetry', labelKey: 'admin.nav.telemetry', icon: Activity },
 ] as const
 
@@ -63,7 +64,7 @@ function useActiveSection(enabled: boolean): [SectionId, (id: SectionId) => void
 
 export function AdminPage() {
   const { t } = useTranslation()
-  const { data, isLoading } = useAdminSettings()
+  const { data, isLoading, isError, refetch } = useAdminSettings()
   const [active, setActive] = useActiveSection(!!data)
 
   if (isLoading) return <LoadingSkeleton />
@@ -94,6 +95,7 @@ export function AdminPage() {
   return (
     <div>
       <PageHeader title={t('admin.title')} />
+      {isError && !data && <ErrorState title={t('common.error')} onRetry={() => void refetch()} />}
       {data && (
         <div className="lg:grid lg:grid-cols-[12.5rem_minmax(0,1fr)] lg:items-start lg:gap-8">
           <nav aria-label={t('admin.nav.label')} className="mb-6 lg:sticky lg:top-6 lg:mb-0">
@@ -122,12 +124,12 @@ export function AdminPage() {
               <EnableBankingSection settings={data.enableBanking} />
               <EnableBankingDebugSection />
             </section>
+            <section id="sync-schedule" aria-label={t('admin.syncSchedule.title')}>
+              <SyncScheduleSection settings={data.syncSchedule} />
+            </section>
             <section id="ai" aria-label={t('admin.nav.ai')}>
               <AiCategorizationSection settings={data.ai} />
               <AiActivitySection />
-            </section>
-            <section id="integrations" aria-label={t('admin.integrations.title')}>
-              <IntegrationsSection integrations={data.integrations} />
             </section>
             <section id="telemetry" aria-label={t('admin.nav.telemetry')}>
               <TelemetrySection settings={data.telemetry} />

@@ -13,6 +13,8 @@ import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { SELECT_CONTROL_CLASS } from '@/lib/constants'
 import { useClassifyHolding, useHoldingClassification } from '@/features/analysis/hooks'
+import { extractErrorMessage } from '@/lib/errors'
+import { translateCountryName } from '@/lib/utils'
 import type {
   HoldingClassificationRequest,
   HoldingClassificationView,
@@ -83,7 +85,8 @@ function ClassificationForm({
   onSubmit: (body: HoldingClassificationRequest) => void
   onClose: () => void
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const language = i18n?.resolvedLanguage ?? i18n?.language
 
   const [sector, setSector] = useState(() => current.sectorKey ?? '')
   const [country, setCountry] = useState(() => current.countryKey ?? '')
@@ -150,7 +153,7 @@ function ClassificationForm({
             <option value="">{t('analysis.classification.inherit')}</option>
             {COUNTRY_KEYS.map((key) => (
               <option key={key} value={key}>
-                {t(`holdings.insight.countryNames.${key}`, key)}
+                {translateCountryName(t, key, language)}
               </option>
             ))}
             <option disabled>──────────</option>
@@ -161,7 +164,7 @@ function ClassificationForm({
           {inferredCountry && (
             <p className="text-sm text-muted-foreground">
               {t('analysis.classification.inferred', {
-                value: t(`holdings.insight.countryNames.${inferredCountry}`, inferredCountry),
+                value: translateCountryName(t, inferredCountry, language),
               })}
             </p>
           )}
@@ -231,9 +234,13 @@ export function HoldingClassificationModal({
   // resolves. The keyed remount stays, because docs/conventions/frontend.md forbids re-seeding
   // form state from an effect.
   const classify = useClassifyHolding()
+  const handleClose = () => {
+    classify.reset()
+    onClose()
+  }
 
   return (
-    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+    <Dialog open={open} onOpenChange={(next) => !next && handleClose()}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('analysis.classification.title')}</DialogTitle>
@@ -242,25 +249,46 @@ export function HoldingClassificationModal({
           </DialogDescription>
         </DialogHeader>
 
-        {current.isPending || !current.data || accountId == null || !ticker ? (
+        {current.isError && !current.data ? (
+          <div className="space-y-4">
+            <p role="alert" className="text-sm text-destructive">
+              {extractErrorMessage(current.error, t('common.error'))}
+            </p>
+            <DialogFooter>
+              <Button type="button" variant="outline" onClick={handleClose}>
+                {t('common.close')}
+              </Button>
+              <Button type="button" onClick={() => void current.refetch()}>
+                {t('common.retry')}
+              </Button>
+            </DialogFooter>
+          </div>
+        ) : current.isPending || !current.data || accountId == null || !ticker ? (
           <div className="space-y-4">
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
             <Skeleton className="h-10 w-full" />
           </div>
         ) : (
-          <ClassificationForm
-            // Remounts when the loaded classification changes, so the lazy initializers re-seed.
-            key={`${current.data.ticker}-${current.data.sectorKey}-${current.data.countryKey}-${current.data.wealthTier}`}
-            ticker={ticker}
-            name={name ?? null}
-            current={current.data}
-            saving={classify.isPending}
-            onSubmit={(body) =>
-              classify.mutate({ accountId, ticker, body }, { onSuccess: onClose })
-            }
-            onClose={onClose}
-          />
+          <>
+            {classify.error && (
+              <p role="alert" className="text-sm text-destructive">
+                {extractErrorMessage(classify.error, t('common.error'))}
+              </p>
+            )}
+            <ClassificationForm
+              // Remounts when the loaded classification changes, so the lazy initializers re-seed.
+              key={`${current.data.ticker}-${current.data.sectorKey}-${current.data.countryKey}-${current.data.wealthTier}`}
+              ticker={ticker}
+              name={name ?? null}
+              current={current.data}
+              saving={classify.isPending}
+              onSubmit={(body) =>
+                classify.mutate({ accountId, ticker, body }, { onSuccess: handleClose })
+              }
+              onClose={handleClose}
+            />
+          </>
         )}
       </DialogContent>
     </Dialog>

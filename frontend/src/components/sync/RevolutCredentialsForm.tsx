@@ -74,9 +74,11 @@ export function RevolutCredentialsForm({ value, onChange, onSubmit, busy, varian
             className={PANEL_INPUT}
             type="password"
             inputMode="numeric"
+            autoComplete="current-password"
             maxLength={6}
             value={value.passcode}
-            onChange={(e) => onChange({ ...value, passcode: e.target.value })}
+            // A passcode is digits only; a leading zero is significant, so it stays a string.
+            onChange={(e) => onChange({ ...value, passcode: e.target.value.replace(/\D/g, '').slice(0, 6) })}
             required
             disabled={busy}
           />

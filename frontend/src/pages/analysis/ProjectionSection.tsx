@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { Pencil, X } from 'lucide-react'
+import { Link } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { CartesianGrid, Line, LineChart, XAxis, YAxis, usePlotArea, useXAxisScale, useYAxisScale } from 'recharts'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -14,15 +15,22 @@ import {
   type ChartConfig,
 } from '@/components/ui/chart'
 import { useProjection, useProjectionDateLabel } from '@/features/analysis/hooks'
+import { useGoals } from '@/features/goals/hooks'
+import { planStatus } from '@/pages/goals/plan-math'
 import { useMoney } from '@/hooks/use-money'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { MONEY_AXIS_WIDTH } from '@/lib/money'
 import { MoneyChartTooltip } from '@/components/shared/MoneyChartTooltip'
-import { cn, formatPercent } from '@/lib/utils'
+import { cn, formatDate, formatPercent, toLocalIsoDate } from '@/lib/utils'
 import type { ProjectionScenario } from '@/types/api'
 import { AXIS_PROPS, AXIS_PROPS_FLUSH } from '@/lib/chart-axis'
 import { labelGutter, spreadLabels } from './projection-labels'
 import { parseCustomRate, projectCustomRate } from './custom-projection'
+import {
+  buildGoalEditUrl,
+  buildRecurringGoalUrl,
+  shouldSuggestDetectedInflow,
+} from './projection-inflow'
 
 /** The backend clamps the horizon to this range; the field says so rather than being silently corrected. */
 const MIN_YEARS = 1
@@ -210,6 +218,9 @@ export function ProjectionSection({ className }: { className?: string }) {
   // A phone's chart has no room beside the lines; the legend and the tooltip still carry the values.
   const showEndLabels = !useIsMobile()
   const projection = useProjection(years)
+  const goals = useGoals()
+  // Lazy, like the goals page: the React Compiler forbids reading the clock while rendering.
+  const [today] = useState(() => toLocalIsoDate())
 
   const customRate = parseCustomRate(customRateRaw)
   const customRateLabel =
@@ -324,6 +335,74 @@ export function ProjectionSection({ className }: { className?: string }) {
 
   const hasSomethingToProject =
     (projection.data?.baseValueEur ?? 0) > 0 || (projection.data?.monthlyInflowEur ?? 0) > 0
+  const detectedAmount = projection.data?.detectedMonthlyInflowEur ?? null
+  const detectedPrefillAmount =
+    projection.data?.detectedInflowPrefillAmountEur ?? detectedAmount
+  const detectedActiveMonths = projection.data?.detectedInflowActiveMonths ?? null
+  const showDetectedSuggestion =
+    projection.data != null &&
+    shouldSuggestDetectedInflow(
+      projection.data.monthlyInflowEur,
+      detectedAmount,
+      detectedActiveMonths,
+    )
+  // A plan that exists but pays nothing this month: name it, and point at it instead of
+  // inviting a second plan for the same money.
+  // Only when no plan is running: beside a running one, an old plan is a record, not the reason
+  // the projection is empty.
+  const plans = (goals.data ?? [])
+    .filter((g) => g.type === 'RECURRING_INVESTMENT')
+    .map((goal) => ({ goal, status: planStatus(goal, today) }))
+  const idlePlan = plans.some(({ status }) => status === 'active')
+    ? undefined
+    : plans.sort((a, b) => (a.status === b.status ? 0 : a.status === 'ended' ? -1 : 1))[0]
+  const idlePlanNote = idlePlan ? (
+    <>
+      {idlePlan.status === 'ended' && idlePlan.goal.endDate
+        ? t('analysis.projection.planEnded', {
+            name: idlePlan.goal.name,
+            date: formatDate(idlePlan.goal.endDate),
+          })
+        : t('analysis.projection.planUpcoming', {
+            name: idlePlan.goal.name,
+            date: formatDate(idlePlan.goal.startDate ?? ''),
+          })}{' '}
+      <Link
+        to={buildGoalEditUrl(idlePlan.goal.id)}
+        className="font-medium text-primary underline-offset-4 hover:underline"
+      >
+        {t('analysis.projection.editPlanLink')}
+      </Link>
+    </>
+  ) : null
+  const detectedCreateUrl = idlePlan
+    ? buildGoalEditUrl(idlePlan.goal.id)
+    : buildRecurringGoalUrl({
+        amount: detectedPrefillAmount,
+        accountId: projection.data?.detectedInflowAccountId ?? null,
+      })
+
+  const detectedSuggestionBanner =
+    showDetectedSuggestion && detectedAmount != null && detectedActiveMonths != null ? (
+      <div className="mb-3 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-xl bg-muted p-3 text-[13px] text-muted-foreground">
+        <span>
+          {t('analysis.projection.detectedPrefix')}{' '}
+          <span className="font-medium tabular-nums text-foreground">
+            {money.amount(detectedAmount, undefined, { maximumFractionDigits: 0 })}
+          </span>
+          {t('analysis.projection.detectedSuffix')}
+        </span>
+        <span aria-hidden="true">·</span>
+        <Link
+          to={detectedCreateUrl}
+          className="font-medium text-primary underline-offset-4 hover:underline"
+        >
+          {idlePlan
+            ? t('analysis.projection.editPlanLink')
+            : t('analysis.projection.detectedAction')}
+        </Link>
+      </div>
+    ) : null
 
   const viewOptions = (['wealth', 'risk', 'allocation'] as const).map((key) => ({
     value: key,
@@ -363,9 +442,41 @@ export function ProjectionSection({ className }: { className?: string }) {
       </CardHeader>
       <CardContent>
         {!projection.data ? null : !hasSomethingToProject ? (
-          <p className="text-sm text-muted-foreground">{t('analysis.projection.nothingToProject')}</p>
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              {idlePlanNote ?? (
+                <>
+                  {t('analysis.projection.nothingToProject')}{' '}
+                  <Link
+                    to={buildRecurringGoalUrl()}
+                    className="font-medium text-primary underline-offset-4 hover:underline"
+                  >
+                    {t('analysis.projection.createRecurringLink')}
+                  </Link>
+                </>
+              )}
+            </p>
+            {detectedSuggestionBanner}
+          </div>
         ) : (
           <>
+            {/* Only the empty case needs words: it says where the monthly figure comes from and how to set it. */}
+            {projection.data.monthlyInflowEur <= 0 && (
+              <p className="mb-3 text-[13px] text-muted-foreground">
+                {idlePlanNote ?? (
+                  <>
+                    {t('analysis.projection.monthlySource')}{' '}
+                    <Link
+                      to={buildRecurringGoalUrl()}
+                      className="font-medium text-primary underline-offset-4 hover:underline"
+                    >
+                      {t('analysis.projection.createRecurringLink')}
+                    </Link>
+                  </>
+                )}
+              </p>
+            )}
+            {detectedSuggestionBanner}
             <ProjectionView
               view={view}
               allocation={<AllocationTrajectory allocation={projection.data.allocation} />}

@@ -1,6 +1,6 @@
 # Feature: Account Visibility (hidden accounts)
 
-> Last updated: 2026-11-03
+> Last updated: 2026-11-27
 
 ## Context
 
@@ -16,7 +16,7 @@ exporting, and being scheduled exactly like a visible one.
 
 `account.hidden boolean NOT NULL DEFAULT false` (`V55__account_hidden.sql`). Deliberately **not**
 folded into the entity's `@org.hibernate.annotations.SQLRestriction("deleted_at IS NULL")`
-(`Account.java`). That restriction is global — it also gates every sync-matching query
+(`backend-rs/src/ledger/model.rs`). That restriction is global — it also gates every sync-matching query
 (`findByExternalAccountIdAndMemberId`, `findByIbanAndMemberId`, etc., see
 [bank-sync.md](./bank-sync.md)). Baking `hidden` into it would silently stop a hidden account from
 being matched/updated by sync, reproducing the soft-delete behavior this feature exists to avoid.
@@ -36,11 +36,19 @@ being matched/updated by sync, reproducing the soft-delete behavior this feature
 - `DashboardService` (net worth / dashboard cards).
 - `budget.AllocationService` (budget allocation).
 - `SavingsService` (savings/livrets totals).
+- `accounts::analysis::pyramid` & `accounts::analysis::diversification` (analysis totals and sector/country exposure).
+- `wealth::dividends::forecast::upcoming` (when `accountId` is omitted; explicit `?accountId=` still reads the requested account) & `wealth::dividends::receipt::received`.
 - `FamilyViewService`'s `SharingLevel.ALL` branch (shared family dashboard another member sees).
   Added in a final-review follow-up (commit `ae09139`) — this call site wasn't in the original
   scope and a hidden account briefly leaked into the shared dashboard until it was found. The
   `SharingLevel.MANUAL` branch is untouched: it uses an explicit per-account share list
   (`findByIdInAndMemberId`), a different, intentional opt-in mechanism unaffected by `hidden`.
+- The categorization queue (`backend-rs/src/budget/repo.rs`, `uncategorized` and `changeable`,
+  #838): the review list and its badge counts, the AI categorization job, "Apply rules", the
+  retro-application of a new rule and the rule preview. A category on a hidden row moves no
+  figure, and the hidden copy of a twice-synced account would otherwise fill the queue.
+  Import-time categorization (rules and brand knowledge base) still stamps hidden rows; their
+  older rows come back into the queue if the account is shown again.
 
 **Intentionally NOT excluded** — these must keep operating on hidden accounts, since hiding is a
 display preference, not a deletion (rationale detailed in the Task 3 brief that shipped this
@@ -82,22 +90,23 @@ on wallet/pocket grouping logic — it's a pure `useMemo` over an `Account[]`, n
 pocket whose parent wallet isn't in the given list (e.g. soft-deleted) falls back into
 `standaloneAccounts`/`nonPocketAccounts` instead of silently vanishing.
 
-`useToggleAccountVisibility()` invalidates `['accounts']`, `['dashboard']`, and `['history']` on
-success, since a visibility change can affect all three.
+`useToggleAccountVisibility()` invalidates `['accounts']`, `['dashboard']`, `['history']`, and
+`['budget']` on success, since a visibility change can affect all four (the budget figures and the
+categorization queue leave hidden accounts out).
 
 ### Key files
 
-- `backend/src/main/resources/db/migration/V55__account_hidden.sql` — the `hidden` column
-- `backend/src/main/java/com/picsou/model/Account.java` — `hidden` field, outside `@SQLRestriction`
-- `backend/src/main/java/com/picsou/repository/AccountRepository.java` — `HiddenFalse` vs.
+- `backend-rs/migrations/V55__account_hidden.sql` — the `hidden` column
+- `backend-rs/src/ledger/model.rs` — `hidden` field, outside `@SQLRestriction`
+- `backend-rs/src/ledger/accounts.rs` — `HiddenFalse` vs.
   unfiltered finders
-- `backend/src/main/java/com/picsou/service/AccountService.java` — `findAll(memberId, includeHidden)`, `setHidden()`
-- `backend/src/main/java/com/picsou/controller/AccountController.java` — `GET ?includeHidden`, `PUT /{id}/visibility`
-- `backend/src/main/java/com/picsou/dto/AccountVisibilityRequest.java` — `{ hidden: boolean }`
-- `backend/src/main/java/com/picsou/service/DashboardService.java`,
-  `backend/src/main/java/com/picsou/service/budget/AllocationService.java`,
-  `backend/src/main/java/com/picsou/service/SavingsService.java`,
-  `backend/src/main/java/com/picsou/service/FamilyViewService.java` — hidden-excluding call sites
+- `AccountService.java` — `findAll(memberId, includeHidden)`, `setHidden()`
+- `backend-rs/src/accounts/service.rs` — `GET ?includeHidden`, `PUT /{id}/visibility`
+- `AccountVisibilityRequest.java` — `{ hidden: boolean }`
+- `backend-rs/src/accounts/dashboard.rs`,
+  `backend-rs/src/budget/allocation.rs`,
+  `backend-rs/src/wealth/savings/mod.rs`,
+  `FamilyViewService.java` — hidden-excluding call sites
 - `frontend/src/features/accounts/hooks.ts` — `useAccountTree`, `useAllAccounts`, `useToggleAccountVisibility`
 - `frontend/src/pages/sync/AccountsVisibilityTab.tsx` — the "Comptes" tab UI
 - `frontend/src/pages/sync/ProviderView.tsx` / `SyncPage.tsx` — view wiring and header entry
@@ -134,7 +143,7 @@ success, since a visibility change can affect all three.
 
 ## Tests
 
-- `backend/src/test/java/com/picsou/service/AccountServiceTest.java`:
+- `AccountServiceTest.java`:
   - `findAll_excludesHiddenAccounts_byDefault()`
   - `findAll_includesHiddenAccounts_whenRequested()`
   - `setHidden_persistsFlag_forOwnedAccount()`

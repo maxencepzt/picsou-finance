@@ -1,6 +1,6 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { render as rtlRender, screen } from '@testing-library/react'
+import { fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { AnalysisPage } from './AnalysisPage'
 import type { WealthPyramid } from '@/types/api'
@@ -18,7 +18,10 @@ vi.mock('@/features/dashboard/hooks', () => ({
   }),
 }))
 vi.mock('@/features/profile/hooks', () => ({ useMemberProfile: () => useMemberProfile() }))
-vi.mock('@/features/budget/hooks', () => ({ useCashflow: () => ({ isLoading: false, data: { net: 800 } }) }))
+vi.mock('@/features/budget/hooks', () => ({
+  useCashflow: () => ({ isLoading: false, data: { net: 800 } }),
+  useRecurring: () => ({ data: undefined }),
+}))
 
 vi.mock('@/features/analysis/hooks', () => ({
   useWealthPyramid: () => useWealthPyramid(),
@@ -33,6 +36,7 @@ vi.mock('@/features/analysis/hooks', () => ({
 
 // jsdom has no matchMedia; the end labels' phone check is not what these tests are about.
 vi.mock('@/hooks/use-mobile', () => ({ useIsMobile: () => false }))
+vi.mock('@/features/goals/hooks', () => ({ useGoals: () => ({ data: [] }) }))
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -76,6 +80,25 @@ describe('AnalysisPage', () => {
     expect(screen.getByText('analysis.empty.title')).toBeInTheDocument()
   })
 
+  it('opens the analysis for a property whose mortgage cancels its value', () => {
+    // 150 000 flat, 150 000 mortgage: zero net wealth, yet a property shock still costs money.
+    useWealthPyramid.mockReturnValue({
+      isLoading: false,
+      isError: false,
+      data: {
+        ...emptyPyramid,
+        tiers: [{
+          tier: 'REAL_ESTATE', valueEur: 0, actualPercent: 0, targetPercent: 30, targetEur: 0, gapPercent: 0,
+          accounts: [{ accountId: 8, name: 'Flat', color: '#000', valueEur: 150000 }],
+        }],
+      },
+    })
+    render(<AnalysisPage />)
+
+    expect(screen.queryByText('analysis.empty.title')).not.toBeInTheDocument()
+    expect(screen.getByText('analysis.simulation.title')).toBeInTheDocument()
+  })
+
   it('disables the targets button until the targets have loaded', () => {
     useWealthPyramid.mockReturnValue({ isLoading: false, isError: false, data: emptyPyramid })
     render(<AnalysisPage />)
@@ -106,5 +129,54 @@ describe('AnalysisPage', () => {
     // Diversification moved to /investments.
     expect(screen.queryByText(/analysis\.diversification/)).not.toBeInTheDocument()
     expect(screen.getByText('analysis.fi.sim.title')).toBeInTheDocument()
+  })
+
+  it('opens the targets modal and focuses the expenses field when clicking the safety-net CTA', async () => {
+    useAllocationTargets.mockReturnValue({
+      data: { monthlyEssentialExpenses: null, safetyNetMonths: 6, realEstatePct: 30, equityPct: 50, cryptoPct: 10, alternativePct: 10 },
+    })
+    useWealthPyramid.mockReturnValue({
+      isLoading: false,
+      isError: false,
+      data: {
+        ...emptyPyramid,
+        totalAssetsEur: 56000,
+        allocatableEur: 50000,
+        safetyNet: { valueEur: 6000, dailyCashEur: 0, targetEur: null, coverage: null, excessEur: 0, known: false, score: null },
+        tiers: [{ tier: 'EQUITY', valueEur: 50000, actualPercent: 100, targetPercent: 50, targetEur: 25000, gapPercent: 50, accounts: [] }],
+        score: { ...emptyPyramid.score, global: 50 },
+      },
+    })
+
+    render(<AnalysisPage />)
+
+    expect(screen.queryByRole('link', { name: /analysis\.safetyNet\.configureCta/ })).not.toBeInTheDocument()
+    const cta = screen.getByRole('button', { name: /analysis\.safetyNet\.configureCta/ })
+    expect(cta).toBeEnabled()
+
+    fireEvent.click(cta)
+
+    expect(await screen.findByText('analysis.targets.title')).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByLabelText('analysis.targets.expenses')).toHaveFocus()
+    })
+  })
+
+  it('disables the safety-net CTA until allocation targets have loaded', () => {
+    useWealthPyramid.mockReturnValue({
+      isLoading: false,
+      isError: false,
+      data: {
+        ...emptyPyramid,
+        totalAssetsEur: 6000,
+        allocatableEur: 0,
+        safetyNet: { valueEur: 6000, dailyCashEur: 0, targetEur: null, coverage: null, excessEur: 0, known: false, score: null },
+        score: { ...emptyPyramid.score, global: null, allocation: null },
+      },
+    })
+
+    render(<AnalysisPage />)
+
+    expect(screen.getByRole('button', { name: /analysis\.safetyNet\.configureCta/ })).toBeDisabled()
   })
 })

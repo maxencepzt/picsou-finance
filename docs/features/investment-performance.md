@@ -98,13 +98,11 @@ the weighted TER, coverage, the costliest lines and the broker fees over 12 mont
 
 ### Key files
 
-- `backend/src/main/java/com/picsou/controller/AnalysisController.java` — the three GETs
-- `backend/src/main/java/com/picsou/service/InvestmentPerformanceService.java` — account selection, currency, shares
-- `backend/src/main/java/com/picsou/service/PerformanceCalculator.java` — TWR, index, volatility, drawdown, XIRR flows
-- `backend/src/main/java/com/picsou/service/Xirr.java` — bisection solver
-- `backend/src/main/java/com/picsou/dto/BenchmarkKey.java` — benchmark whitelist, the only list of their tickers
-- `backend/src/main/java/com/picsou/config/PriceBackfillRunner.java`, `service/SchedulerService.java` — fill the benchmark series
-- `backend/src/main/java/com/picsou/dto/PerformanceResponse.java`, `BenchmarkResponse.java`, `FeesResponse.java`
+- Backend: the three GETs (`/api/analysis/performance`, `/benchmark`, `/fees`) were written for the
+  Java backend; their port to the Rust backend (`backend-rs/`) is pending. The flow below describes
+  that implementation: account selection, currency and shares; TWR, index, volatility, drawdown and
+  XIRR flows (bisection solver); one whitelist of benchmark tickers; the benchmark series filled at
+  startup and by the scheduler.
 
 ### Flow
 

@@ -1,6 +1,6 @@
 # Feature: Demo mode
 
-> Last updated: 2026-11-05
+> Last updated: 2026-12-13
 
 ## Context
 
@@ -11,6 +11,14 @@ Allows running the frontend without a backend or authentication. Used for local 
 ### Activation
 
 The `VITE_DEMO_MODE=true` environment variable in `frontend/.env` enables the mode. It is a build-time value read via `import.meta.env`.
+
+### Published image
+
+CI publishes the demo as `ghcr.io/<owner>/picsou-finance/demo` (`docker/Dockerfile.demo`: the frontend built with `VITE_DEMO_MODE=true`, served by nginx on 8080). It uses the app image's tags (`nightly` on main, the semver on a release tag). Do not build it by hand for deployment.
+
+nginx applies the app's SPA and security header rules (`backend-rs/src/http/mod.rs`): `server_tokens off`, `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-XSS-Protection: 0`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Permissions-Policy: camera=(), microphone=(), geolocation=()` are emitted on every location and error response via `/etc/nginx/snippets/security-headers.conf`. Files under `/assets/` are cached for a year (`immutable`), every other file and the `index.html` fallback of client routes are `no-cache`, `.webmanifest` files are served as `application/manifest+json`, and a missing static file (`.js`, `.css`, `.webmanifest`, images, fonts) is a 404, never `index.html`. A tab still on the previous build after a redeploy therefore gets a 404 for a removed chunk instead of HTML.
+
+A new GHCR package may start private. After the first publication the repository owner must check that `picsou-finance/demo` is public, then check an anonymous pull (`DOCKER_CONFIG="$(mktemp -d)" docker pull ghcr.io/cloeille/picsou-finance/demo:nightly`).
 
 ### Request interception
 
@@ -104,4 +112,7 @@ The Playwright suite (`frontend/e2e/*.spec.ts`, `make test-e2e`) runs entirely a
 
 The goals E2E test waits for each named savings goal and its progress bar, including "Voyage au Japon". Navigation alone does not establish readiness because route fallbacks wait 200 ms before appearing. The demo session probe still sets the signed-in user while `RequireAuth` renders immediately. The admin guard waits for the user before checking the role and uses the same delayed loading spinner as other guards.
 
-CI (`.github/workflows/ci.yml` job `e2e`) installs Chromium, runs the same command, and uploads `playwright-report/` on failure. A red e2e job blocks the Docker publish job.
+The `e2e` job installs and probes the Chromium headless shell before `make test-e2e`.
+It keys the cache on Playwright's browser manifest. Only branch pushes save the cache.
+Local runs still install full Chromium. CI uploads `playwright-report/` on failure and
+blocks Docker publishing if the suite fails.

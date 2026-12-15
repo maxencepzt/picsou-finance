@@ -1,6 +1,6 @@
 # Feature: Wealth pyramid (Analysis)
 
-> Last updated: 2026-11-05
+> Last updated: 2026-12-01
 
 ## Context
 
@@ -28,7 +28,12 @@ silently vanish from a chart. A `Map` cannot have this property; a switch expres
 | `REAL_ESTATE` | `REAL_ESTATE`, `SCPI` (and `LOAN`, only so the switch stays total — loans never enter as assets) |
 | `EQUITY` | `PEA`, `COMPTE_TITRES`, `BROKERAGE`, `EMPLOYEE_SAVINGS`, `ASSURANCE_VIE`, `PER` |
 | `CRYPTO` | `CRYPTO` |
-| `ALTERNATIVE` | `PRECIOUS_METALS`, `OTHER` |
+| `ALTERNATIVE` | `PRECIOUS_METALS`, `CROWDFUNDING`, `OTHER` |
+
+`CROWDFUNDING` (issue #902) is a bond on a project, real-estate or business: the risk is the
+project's and its developer's, not the property's, so it sits with the alternatives rather than
+with `REAL_ESTATE`. It is a valued balance like `SCPI` (`is_ledger()` is false), and its asset
+class is `INVESTMENT`, so money paid into it counts as a contribution.
 
 This is **not** `AccountsPage.ASSET_FILTER_MAP`, and PR1 does not touch it: the filters group
 accounts the way a user browses them, the pyramid groups them by the role they play. To avoid a
@@ -52,6 +57,12 @@ Whatever the lines do not account for — cash inside the envelope, and any posi
 providers dropped — stays with the account's own tier as a **residual**. Without it, a
 life-insurance euro fund would vanish from the pyramid while still counting in the dashboard's
 net worth.
+
+An account without holdings that declares a [tracked fund](./tracked-fund.md) (an ISIN, and not
+a liability, peer loan, real estate, SCPI or pocket) is not tiered by its type: its whole value
+goes to `tracked_fund::tier`, the member's `wealth_tier` override on the fund's key (linked ticker,
+else the ISIN), else `EQUITY`. A recurring plan into such an account is tiered the same way in the
+projection.
 
 ### Aggregation
 
@@ -77,7 +88,8 @@ not a share — six months of rent is six months of rent whatever the portfolio 
 through — rent, groceries, the card — not what stands between the member and a bad month, so
 counting it would report a buffer that is largely already committed. Current-account money is
 reported separately as `safetyNet.dailyCashEur`, so it is visible rather than silently dropped,
-and scored nowhere.
+and scored nowhere. The test runs on the account's **resolved** tier: a `CHECKING` account
+tracking a fund counts as daily cash only if an override moves that fund to `SAFETY_NET`.
 
 Everything cash-like then sits **outside** the allocation:
 
@@ -151,8 +163,10 @@ exists to prevent.
 
 1. **Window** — the last six *complete* months. Excluding the current month is not optional: a
    partial month drags the mean down by up to a sixth, exactly the direction that under-sizes.
-2. **Scope** — `CHECKING` accounts only, each month's total weighted by the member's share so a
-   couple's joint account is not counted twice.
+2. **Scope** — visible `CHECKING` accounts only, each month's total weighted by the member's share
+   so a couple's joint account is not counted twice. A hidden account's debits are left out, as in
+   the budget queries: it is often a second connector's copy of a visible one, and would count
+   every debit twice. Its credits still match a visible debit as the other leg of a transfer.
 3. **Counterparty matching**, the only reliable rule — a debit is internal when a credit of the
    same amount landed on another readable account within ±3 days. Real double-entry matching,
    so it catches a livret top-up or a PEA funding whatever the wording. A matched credit is
@@ -198,19 +212,31 @@ the projection ([goal-recurring-investment.md](./goal-recurring-investment.md)) 
 independence ([financial-independence.md](./financial-independence.md)); the diversification
 section moved to `/investments` ([investments-page.md](./investments-page.md)).
 
+### Expense suggestion and prefilling
+
+Inside `AllocationTargetsModal`, the monthly essential expenses field uses a single suggestion source, rounded to the nearest euro:
+
+1. **Observed-months estimate first** (`useEssentialExpenseEstimate`, over the last six complete months).
+2. **Budget recurring series as fallback** (`useRecurring` + `recurringSummary().monthlyExpenses`), used only once the estimate query has settled with no figure.
+
+- **No saved value (`monthlyEssentialExpenses == null`)**: the field prefills with that single rounded figure as soon as its query resolves (unless the user has already typed in the field), with a provenance note stating whether it comes from the observed months or from recurring expenses and reminding the member to adjust it. Nothing is persisted until the dialog is saved.
+- **Saved value present (or user-edited value)**: the saved or typed figure is never overwritten; a single inline row displays the suggestion on the left and a right-aligned minimalist `Use` link on the right, applying the value without saving. It stays hidden whenever the current field value already matches to the nearest euro.
+- **Neither source available**: the field remains empty with no suggestion.
+
 ### Key files
 
 Backend:
-- `backend/src/main/java/com/picsou/model/WealthTier.java` — the tiers and the exhaustive mapping
-- `backend/src/main/java/com/picsou/model/AccountType.java` — `ASSURANCE_VIE`, `SCPI`, `isInvestment()`
-- `backend/src/main/java/com/picsou/model/MemberAllocationProfile.java` — targets; absence means defaults
-- `backend/src/main/java/com/picsou/model/HoldingClassification.java` — the user's override
-- `backend/src/main/java/com/picsou/service/WealthPyramidService.java` — classification and scoring
-- `backend/src/main/java/com/picsou/service/AllocationTargetService.java` — read/replace, owns the defaults
-- `backend/src/main/java/com/picsou/service/EssentialExpenseEstimator.java` — the transaction-derived estimate
-- `backend/src/main/java/com/picsou/controller/AnalysisController.java` — `/api/analysis`
-- `backend/src/main/resources/db/migration/V82__account_type_life_insurance_and_scpi.sql`
-- `backend/src/main/resources/db/migration/V83__wealth_allocation.sql`
+- `backend-rs/src/ledger/model.rs` — the tiers and the exhaustive mapping
+- `backend-rs/src/ledger/model.rs` — `ASSURANCE_VIE`, `SCPI`, `isInvestment()`
+- `MemberAllocationProfile.java` — targets; absence means defaults
+- `backend-rs/src/accounts/classification.rs` — the user's override
+- `backend-rs/src/accounts/analysis/pyramid.rs` — classification and scoring
+- `backend-rs/src/accounts/tracked_fund.rs` — the tier of an account tracking a fund
+- `backend-rs/src/accounts/analysis/targets.rs` — read/replace, owns the defaults
+- `backend-rs/src/accounts/analysis/expenses.rs` — the transaction-derived estimate
+- `backend-rs/src/accounts/analysis/mod.rs` — `/api/analysis`
+- `backend-rs/migrations/V82__account_type_life_insurance_and_scpi.sql`
+- `backend-rs/migrations/V83__wealth_allocation.sql`
 
 Frontend:
 - `frontend/src/pages/analysis/AnalysisPage.tsx`, `PyramidSection.tsx`, `tier-colors.ts`, `AllocationTargetsModal.tsx`
@@ -226,7 +252,7 @@ GET /api/analysis/pyramid
   └─ WealthPyramidService.pyramid(memberId)
        ├─ accessResolver.readableAccounts + sharesFor          (the dashboard's contract)
        ├─ per account, skipping LOAN:
-       │    ├─ no holdings → valuation().liveEur() × share → account's tier
+       │    ├─ no holdings → valuation().liveEur() × share → tracked fund's tier ▸ account's tier
        │    └─ holdings    → per line: override ▸ provider tier ▸ CoinGecko ▸ account tier
        │                     + residual (envelope cash, unpriced lines) → account tier
        ├─ RealEstateSummaryService.summarize → subtract mortgage debt from REAL_ESTATE
@@ -261,7 +287,7 @@ GET /api/analysis/pyramid
   `requisition_status` and `sharing_level` (all pre-V21) are native, and every enum since uses
   `VARCHAR(n)` + a named `ck_` CHECK. This feature follows the **code**. Correcting the doc is a
   separate, deliberate commit — moving a convention inside the diff that deviates from it is what
-  `CODING_RULES.md` §0 forbids.
+  the convention-integrity rule in `CLAUDE.md` forbids.
 - **`ALTER TYPE … ADD VALUE` must stand alone in its migration.** PostgreSQL refuses to *use* a
   new enum value in the transaction that added it, so V82 references neither `ASSURANCE_VIE` nor
   `SCPI`. Same reason V69 and V79 are one-liners.
@@ -305,7 +331,9 @@ GET /api/analysis/pyramid
 - `AllocationTargetServiceTest` — defaults without an insert, create, update, clearing expenses
 - `AllocationTargetsRequestTest` — pins that `@AssertTrue` on a *record* is picked up at all
 - `AnalysisControllerTest` — the member id comes from `UserContext`
-- `AnalysisPage.test.tsx`, `PyramidSection.test.tsx` (one row per tier, unrated safety net, the
+- `tests/integration/accounts/analysis.rs` — a tracked account in its fund's tier, daily cash on
+  the resolved tier, a recurring plan into a tracked account
+- `AnalysisPage.test.tsx`, `AllocationTargetsModal.test.tsx`, `PyramidSection.test.tsx` (one row per tier, unrated safety net, the
   gap flagged only past 5 points, excess cushion, modifiers hidden at zero)
 - `e2e/analysis.spec.ts` — the tier check is scoped to the "Pyramide patrimoniale" card, because
   the score card's alerts can name a tier too; the safety net is the base box, not a tier row
@@ -314,5 +342,13 @@ GET /api/analysis/pyramid
 
 - Related: [Accounts overview](./accounts-overview.md) — `ASSET_FILTER_MAP`, the other grouping
 - Related: [Ownership shares](./account-ownership-shares.md) — the weighting contract
+- Related: [Tracked fund](./tracked-fund.md) — an account counted as the fund it holds
 - Related: [Real estate valuation](./real-estate-valuation.md) — where `loanToValue` comes from
 - Related: [Navigation](./sidebar-navigation.md) — the fifth entry and the mobile bar
+
+## Co-owned accounts
+
+A co-owner sees their weighted share of a shared account with holdings, like the owner sees
+theirs. The Java backend answered `404` there (it checked that the account was readable, then
+loaded the holdings of the owner's accounts only); the Rust backend loads the holdings of every
+readable account, and the contract scenario `analysis.isolation` records the new answer.

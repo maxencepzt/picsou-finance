@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { AlertTriangle, Check, TrendingUp, TriangleAlert } from 'lucide-react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { cn, formatDecimal, formatPercent } from '@/lib/utils'
@@ -129,7 +130,13 @@ function Alerts({ alerts }: { alerts: WealthAlert[] }) {
 }
 
 /** The base of the pyramid: measured in euros against an absolute target, not as a share. */
-function SafetyNetBase({ safetyNet }: { safetyNet: SafetyNetLine }) {
+function SafetyNetBase({
+  safetyNet,
+  onConfigureExpenses,
+}: {
+  safetyNet: SafetyNetLine
+  onConfigureExpenses?: () => void
+}) {
   const { t } = useTranslation()
   // Coverage is capped for the bar only — the figure beside it still tells the truth.
   // Loose: an absent coverage arrives as undefined, and undefined * 100 is NaN.
@@ -181,7 +188,19 @@ function SafetyNetBase({ safetyNet }: { safetyNet: SafetyNetLine }) {
           )}
         </>
       ) : (
-        <p className="text-muted-foreground">{t('analysis.safetyNet.unknown')}</p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-muted-foreground">{t('analysis.safetyNet.unknown')}</p>
+          {/* Opens the targets modal on the expenses field, where the figure is entered. */}
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={onConfigureExpenses}
+            disabled={!onConfigureExpenses}
+          >
+            {t('analysis.safetyNet.configureCta')}
+          </Button>
+        </div>
       )}
 
       {safetyNet.dailyCashEur > 0 && (
@@ -196,7 +215,13 @@ function SafetyNetBase({ safetyNet }: { safetyNet: SafetyNetLine }) {
   )
 }
 
-export function PyramidSection({ pyramid }: { pyramid: WealthPyramid }) {
+export function PyramidSection({
+  pyramid,
+  onConfigureExpenses,
+}: {
+  pyramid: WealthPyramid
+  onConfigureExpenses?: () => void
+}) {
   const { t } = useTranslation()
   const { safetyNet, score, alerts } = pyramid
   const tiers = [...pyramid.tiers].sort((a, b) => RISK_ORDER.indexOf(a.tier) - RISK_ORDER.indexOf(b.tier))
@@ -271,7 +296,7 @@ export function PyramidSection({ pyramid }: { pyramid: WealthPyramid }) {
               <TierRow key={line.tier} line={line} />
             ))}
           </div>
-          <SafetyNetBase safetyNet={safetyNet} />
+          <SafetyNetBase safetyNet={safetyNet} onConfigureExpenses={onConfigureExpenses} />
         </CardContent>
       </Card>
     </div>

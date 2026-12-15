@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { StubImage } from '@/test/stubImage'
@@ -187,5 +187,40 @@ describe('HoldingsTable logos', () => {
     })
     expect(rowFor('AAPL').queryByRole('img')).not.toBeInTheDocument()
     expect(screen.getByText('accounts.holdings')).toBeInTheDocument()
+  })
+
+  it('opens row detail on click and offers edit, classify, and delete without triggering row select', () => {
+    const onSelect = vi.fn()
+    const onEdit = vi.fn()
+    const onClassify = vi.fn()
+    const onDelete = vi.fn()
+    render(
+      <HoldingsTable
+        holdings={[AAPL]}
+        onSelect={onSelect}
+        onEdit={onEdit}
+        onClassify={onClassify}
+        onDelete={onDelete}
+      />,
+    )
+
+    fireEvent.click(screen.getByText('Apple'))
+    expect(onSelect).toHaveBeenCalledTimes(1)
+    expect(onSelect).toHaveBeenCalledWith(AAPL)
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.edit' }))
+    expect(onEdit).toHaveBeenCalledWith(AAPL)
+    fireEvent.click(screen.getByRole('button', { name: 'analysis.classification.action' }))
+    expect(onClassify).toHaveBeenCalledWith(AAPL)
+    fireEvent.click(screen.getByRole('button', { name: 'common.delete' }))
+    expect(onDelete).toHaveBeenCalledWith(AAPL)
+    expect(onSelect).toHaveBeenCalledTimes(1)
+
+    // Keyboard Enter on the row itself opens detail, while Enter on an action button does not.
+    const row = screen.getByText('Apple').closest('tr')!
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(onSelect).toHaveBeenCalledTimes(2)
+    fireEvent.keyDown(screen.getByRole('button', { name: 'common.edit' }), { key: 'Enter' })
+    expect(onSelect).toHaveBeenCalledTimes(2)
   })
 })

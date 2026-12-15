@@ -29,11 +29,11 @@ message as the password form), so the activation link remains the only path. See
 
 ### Key files
 
-- `backend/src/main/java/com/picsou/config/AdminRecoveryRunner.java` — the boot-time runner
-- `backend/src/main/java/com/picsou/controller/AuthController.java#activate` — consumes the token
-- `backend/src/main/java/com/picsou/service/ActivationService.java` — shared activation sink (token cleared, `tokenVersion` bump, Remember-Me revocation, `admin.recovery.completed` audit)
-- `backend/src/main/java/com/picsou/service/SetupAuditService.java` — records the audit entries
-- `backend/src/main/resources/application.yml` — `app.admin-recovery.enabled` binding
+- `backend-rs/src/admin/recovery.rs` — the boot-time runner
+- `backend-rs/src/setup_auth/#activate` — consumes the token
+- `ActivationService.java` — shared activation sink (token cleared, `tokenVersion` bump, Remember-Me revocation, `admin.recovery.completed` audit)
+- `backend-rs/src/setup_auth/audit.rs` — records the audit entries
+- `backend-rs/src/config.rs` — reads `ADMIN_RECOVERY_ENABLED`
 - `.env.example` — `ADMIN_RECOVERY_ENABLED` variable documented
 
 ### Flow
@@ -75,7 +75,7 @@ operator: set ADMIN_RECOVERY_ENABLED=false, restart
 ## Gotchas / Pitfalls
 
 - The flag is read **only at boot** (Spring `@Value`). Setting it at runtime has no effect — the operator must restart.
-- All ADMIN users get a new token, not just the one whose password was lost. Acceptable for self-hosted (typically 1 admin) but worth knowing.
+- All ADMIN users get a new token, not just the one whose password was lost. Acceptable for self-hosted (typically 1 admin) but worth knowing. Deactivating peer admins does **not** make them impersonable: `Auth::effective_member` refuses `?memberId=` for every `ADMIN` user (and any user with a password set), whether activated or not.
 - The activation URL is logged at `WARN` level. If your log aggregation forwards WARN to alerting, you'll get a notification — that's intentional (visibility).
 - `tokenVersion` increment invalidates the admin's existing sessions immediately. If recovery is triggered while the admin is still logged in elsewhere, that session is killed.
 - The token URL contains a secret. Be mindful where logs are stored — anyone with read access to logs during the 1-hour window can hijack the recovery.

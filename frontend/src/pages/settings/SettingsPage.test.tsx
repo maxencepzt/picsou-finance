@@ -44,7 +44,7 @@ vi.mock('@/hooks/use-money', () => ({
 vi.mock('@/features/auth/hooks', () => ({
   useLogout: () => ({ mutate: vi.fn() }),
 }))
-vi.mock('./security/SecuritySection', () => ({ SecuritySection: () => null }))
+vi.mock('./security/SecuritySection', () => ({ SecuritySection: () => <p>security section</p> }))
 vi.mock('./sections/AccessKeysSection', () => ({ AccessKeysSection: () => null }))
 vi.mock('./sections/ProfileSection', () => ({ ProfileSection: () => null }))
 vi.mock('./sections/ConnectedAppsSection', () => ({ ConnectedAppsSection: () => null }))
@@ -67,4 +67,19 @@ describe('SettingsPage', () => {
       repository,
     )
   })
+
+  it.each(['resume=archive', 'sso=linked', 'ssoError=REAUTH_FAILED'])(
+    'opens Security on the way back from an IdP round trip (%s)',
+    (query) => {
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <MemoryRouter initialEntries={[`/settings?${query}`]}>
+            <SettingsPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+
+      expect(screen.getByText('security section')).toBeInTheDocument()
+    },
+  )
 })

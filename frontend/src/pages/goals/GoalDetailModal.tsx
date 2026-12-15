@@ -14,6 +14,8 @@ import { Loader2 } from 'lucide-react'
 import { type TimeRange } from '@/components/shared/TimeRangeSelector'
 import { formatPercent } from '@/lib/utils'
 import { goalStatus } from './goal-stats'
+
+const GOAL_HISTORY_RANGES: TimeRange[] = ['7D', '1M', '3M', 'YTD', '1Y', 'ALL']
 import { Stat, StatusDot } from './Stat'
 
 interface GoalDetailModalProps {
@@ -27,7 +29,8 @@ export function GoalDetailModal({ goalId, onClose }: GoalDetailModalProps) {
 
   const { data: goal, isLoading: goalLoading } = useGoal(goalId ?? 0)
   const accountIds = useMemo(() => goal?.accounts.map(a => a.id) ?? [], [goal])
-  const { data: history, isLoading: historyLoading } = useHistory(accountIds, 12)
+  // Always fetch full history so the goal creation baseline stays anchored even when zooming to shorter ranges.
+  const { data: history, isLoading: historyLoading } = useHistory(accountIds, 1200)
 
   const open = goalId != null
   const isLoading = goalLoading || historyLoading
@@ -120,6 +123,8 @@ export function GoalDetailModal({ goalId, onClose }: GoalDetailModalProps) {
                   range={range}
                   onRangeChange={setRange}
                   showInvested={false}
+                  totalLabel={t('goals.currentTotal')}
+                  ranges={GOAL_HISTORY_RANGES}
                   target={
                     goal.deadline != null && goal.targetAmount != null
                       ? {

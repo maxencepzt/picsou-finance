@@ -26,15 +26,25 @@ import {
   useSyncSimplefin,
   useWiseStatus,
   useSyncWise,
+  useYomoniStatus,
+  useSyncYomoni,
   useLouveStatus,
   useSyncLouve,
 } from '@/features/sync/hooks'
 import { useAccounts } from '@/features/accounts/hooks'
 import { syncKeys } from '@/features/sync/keys'
 import { revolutErrorLabel } from '@/features/sync/revolut-phase'
-import { formatApiError, formatTrAuthError, isTrSessionDeadError } from '@/lib/errors'
+import {
+  formatApiError,
+  formatCryptoExchangeError,
+  formatTrAuthError,
+  formatYomoniError,
+  getErrorCode,
+  isTrSessionDeadError,
+} from '@/lib/errors'
+import { isHttpUrl } from '@/lib/utils'
 import { logoKeyUrl, providerLogoUrl } from '@/lib/provider-logos'
-import type { Account } from '@/types/api'
+import type { Account, SidecarSessionStatus } from '@/types/api'
 import { catalogEntry, type ProviderCategory } from './catalog'
 
 export const REVOLUT_CONNECTION_ID = 'revolut'
@@ -66,9 +76,31 @@ function isJobRunning(syncStatus: string | undefined): boolean {
   return syncStatus === 'QUEUED' || syncStatus === 'RUNNING'
 }
 
+type SidecarStatus = SidecarSessionStatus & { savedIdentifier?: string | null }
+
+/**
+ * A browser-sidecar connector's row. Its date is the last *successful* import: a later failed
+ * attempt must not read as a recent sync. Older servers only send the completion time, which
+ * proves a success only when that job succeeded.
+ */
+function sidecarRow<T extends ProviderType>(type: T, name: string, provider: string | undefined, status: SidecarStatus | undefined) {
+  return {
+    type, name, provider,
+    active: status?.isActive ?? false,
+    lastSyncedAt: status?.lastSuccessfulSyncAt
+      ?? (status?.syncStatus === 'SUCCESS' ? status.lastSyncCompletedAt : null) ?? null,
+    // A first import can fail before the connector created a single account: keep the row.
+    hasSession: status != null && (status.isActive || status.syncStatus !== 'IDLE' || status.savedIdentifier != null),
+    failed: status?.syncStatus === 'FAILED',
+    running: isJobRunning(status?.syncStatus),
+    canReconnect: status?.canReconnect === true,
+  }
+}
+
 export type ProviderType = 'bank' | 'exchange' | 'wallet' | 'tr' | 'finary' | 'bourso' | 'revolut'
   | 'amundi' | 'fortuneo' | 'bourse-direct' | 'degiro' | 'ibkr' | 'simplefin' | 'wise'
   | 'amex' | 'corum' | 'sofidy' | 'louve' | 'caisse-epargne' | 'banque-populaire' | 'lbp' | 'bnp' | 'cmes' | 'natixis' | 'cic'
+  | 'yomoni' | 'premiere-brique'
 
 export interface SyncConnection {
   /** The connector's server-side job is queued or running. */
@@ -108,6 +140,7 @@ export function connectionState(c: SyncConnection): ConnectionState {
     case 'SESSION_EXPIRED':
     case 'EXPIRED':
     case 'TOTP_REQUIRED':
+    case 'NO_ACCOUNTS': // Enable Banking authorised the consent but shared no account (restricted mode).
       return 'expired'
     default:
       return c.lastSyncedAt ? 'connected' : 'never'
@@ -143,7 +176,7 @@ export function needsReconnect(c: SyncConnection, trActive: boolean, revolutReme
   if (c.providerType === 'finary') return c.status === 'TOTP_REQUIRED'
   if (c.providerType === 'tr') return !trActive
   if (c.providerType === 'revolut') return !revolutRemembered
-  if (c.providerType === 'bank') return c.status === 'EXPIRED' || c.status === 'FAILED'
+  if (c.providerType === 'bank') return c.status === 'EXPIRED' || c.status === 'FAILED' || c.status === 'NO_ACCOUNTS'
   return c.needsReauth === true
 }
 
@@ -167,9 +200,11 @@ export function useSyncConnections() {
   const { data: ibkrStatus } = useIbkrStatus()
   const { data: simplefinStatus } = useSimplefinStatus()
   const { data: wiseStatus } = useWiseStatus()
+  const { data: yomoniStatus } = useYomoniStatus()
   const { data: amexStatus } = useProviderStatus('amex')
   const { data: corumStatus } = useProviderStatus('corum')
   const { data: sofidyStatus } = useProviderStatus('sofidy')
+  const { data: premiereBriqueStatus } = useProviderStatus('premiereBrique')
   const { data: louveStatus } = useLouveStatus()
   const { data: cmesStatus } = useProviderStatus('cmes')
   const { data: natixisStatus } = useProviderStatus('natixis')
@@ -203,62 +238,21 @@ export function useSyncConnections() {
    * Banque Populaire stamps its regional bank's name, so it matches any of those labels.
    */
   const sessionProviders = useMemo(() => [
-    {
-      type: 'amundi' as const, name: 'Amundi', provider: 'Amundi Épargne Salariale',
-      active: amundiStatus?.isActive ?? false, lastSyncedAt: amundiStatus?.lastSyncCompletedAt ?? null,
-      failed: amundiStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(amundiStatus?.syncStatus),
-    },
-    {
-      type: 'fortuneo' as const, name: 'Fortuneo', provider: 'Fortuneo',
-      active: fortuneoStatus?.isActive ?? false, lastSyncedAt: fortuneoStatus?.lastSyncCompletedAt ?? null,
-      failed: fortuneoStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(fortuneoStatus?.syncStatus),
-    },
-    {
-      type: 'bourso' as const, name: 'BoursoBank', provider: 'BoursoBank',
-      active: boursoStatus?.isActive ?? false, lastSyncedAt: boursoStatus?.lastSyncCompletedAt ?? null,
-      failed: boursoStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(boursoStatus?.syncStatus),
-    },
-    {
-      type: 'caisse-epargne' as const, name: "Caisse d'Epargne", provider: "Caisse d'Epargne",
-      active: caisseEpargneStatus?.isActive ?? false, lastSyncedAt: caisseEpargneStatus?.lastSyncCompletedAt ?? null,
-      failed: caisseEpargneStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(caisseEpargneStatus?.syncStatus),
-    },
+    sidecarRow('amundi', 'Amundi', 'Amundi Épargne Salariale', amundiStatus),
+    sidecarRow('fortuneo', 'Fortuneo', 'Fortuneo', fortuneoStatus),
+    sidecarRow('bourso', 'BoursoBank', 'BoursoBank', boursoStatus),
+    sidecarRow('caisse-epargne', "Caisse d'Epargne", "Caisse d'Epargne", caisseEpargneStatus),
     {
       // No exact `provider`: every Banque Populaire label goes through `ownsAccount`, so a
       // manual account carrying one (picked from the bank catalog or typed) never shows a
       // session row: this connector never synced it.
-      type: 'banque-populaire' as const, name: 'Banque Populaire', provider: undefined,
+      ...sidecarRow('banque-populaire', 'Banque Populaire', undefined, banquePopulaireStatus),
       ownsAccount: (a: Account) =>
         !a.isManual && a.provider != null && BANQUE_POPULAIRE_PROVIDERS.has(a.provider),
-      active: banquePopulaireStatus?.isActive ?? false, lastSyncedAt: banquePopulaireStatus?.lastSyncCompletedAt ?? null,
-      failed: banquePopulaireStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(banquePopulaireStatus?.syncStatus),
     },
-    {
-      type: 'lbp' as const, name: 'La Banque Postale', provider: 'La Banque Postale',
-      active: lbpStatus?.isActive ?? false, lastSyncedAt: lbpStatus?.lastSyncCompletedAt ?? null,
-      hasSession: lbpStatus != null
-        && (lbpStatus.isActive || lbpStatus.syncStatus !== 'IDLE' || lbpStatus.savedIdentifier != null),
-      failed: lbpStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(lbpStatus?.syncStatus),
-    },
-    {
-      type: 'bnp' as const, name: 'BNP Paribas / Hello bank!', provider: 'BNP Paribas',
-      active: bnpStatus?.isActive ?? false, lastSyncedAt: bnpStatus?.lastSyncCompletedAt ?? null,
-      hasSession: bnpStatus != null && (bnpStatus.isActive || bnpStatus.syncStatus !== 'IDLE'),
-      failed: bnpStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(bnpStatus?.syncStatus),
-    },
-    {
-      type: 'bourse-direct' as const, name: 'Bourse Direct', provider: 'Bourse Direct',
-      active: bourseDirectStatus?.isActive ?? false, lastSyncedAt: bourseDirectStatus?.lastSyncCompletedAt ?? null,
-      failed: bourseDirectStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(bourseDirectStatus?.syncStatus),
-    },
+    sidecarRow('lbp', 'La Banque Postale', 'La Banque Postale', lbpStatus),
+    sidecarRow('bnp', 'BNP Paribas / Hello bank!', 'BNP Paribas', bnpStatus),
+    sidecarRow('bourse-direct', 'Bourse Direct', 'Bourse Direct', bourseDirectStatus),
     {
       type: 'degiro' as const, name: 'DEGIRO', provider: 'DEGIRO',
       active: degiroStatus?.isActive ?? false, lastSyncedAt: degiroStatus?.lastSyncedAt ?? null,
@@ -286,25 +280,22 @@ export function useSyncConnections() {
       reauth: wiseStatus?.status === 'REAUTH_REQUIRED',
     },
     {
-      type: 'amex' as const, name: 'American Express', provider: 'American Express',
-      active: amexStatus?.isActive ?? false, lastSyncedAt: amexStatus?.lastSyncCompletedAt ?? null,
-      failed: amexStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(amexStatus?.syncStatus),
+      type: 'yomoni' as const, name: 'Yomoni', provider: 'Yomoni',
+      active: yomoniStatus?.connected ?? false, lastSyncedAt: yomoniStatus?.lastSyncedAt ?? null,
+      failed: yomoniStatus?.status === 'ERROR' || yomoniStatus?.status === 'REAUTH_REQUIRED',
+      // Rejected credentials only clear with a new login, on the Yomoni view.
+      reauth: yomoniStatus?.status === 'REAUTH_REQUIRED',
     },
+    sidecarRow('amex', 'American Express', 'American Express', amexStatus),
     {
-      type: 'corum' as const, name: 'CORUM', provider: 'CORUM',
+      ...sidecarRow('corum', 'CORUM', 'CORUM', corumStatus),
       ownsAccount: (a: Account) => a.scpi?.corumFundCode != null,
-      active: corumStatus?.isActive ?? false, lastSyncedAt: corumStatus?.lastSyncCompletedAt ?? null,
-      failed: corumStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(corumStatus?.syncStatus),
     },
     {
-      type: 'sofidy' as const, name: 'Sofidy', provider: 'Sofidy',
+      ...sidecarRow('sofidy', 'Sofidy', 'Sofidy', sofidyStatus),
       ownsAccount: (a: Account) => a.scpi?.sofidyFundCode != null,
-      active: sofidyStatus?.isActive ?? false, lastSyncedAt: sofidyStatus?.lastSyncCompletedAt ?? null,
-      failed: sofidyStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(sofidyStatus?.syncStatus),
     },
+    sidecarRow('premiere-brique', 'La Première Brique', 'La Première Brique', premiereBriqueStatus),
     {
       type: 'louve' as const, name: 'Louve Invest', provider: 'Louve Invest',
       ownsAccount: (a: Account) => a.scpi?.louveFundCode != null,
@@ -313,31 +304,11 @@ export function useSyncConnections() {
       // A refused grant only clears with a new consent, given from the Louve Invest view.
       reauth: louveStatus?.status === 'REAUTH_REQUIRED',
     },
-    {
-      type: 'cmes' as const, name: 'Crédit Mutuel / CIC Épargne Salariale', provider: 'Crédit Mutuel Épargne Salariale',
-      active: cmesStatus?.isActive ?? false, lastSyncedAt: cmesStatus?.lastSyncCompletedAt ?? null,
-      // A stored session is never IDLE (it is queued as it is created): an expired one is kept
-      // even before its first sync created an account, so the saver can reconnect from here.
-      hasSession: cmesStatus != null && cmesStatus.syncStatus !== 'IDLE',
-      failed: cmesStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(cmesStatus?.syncStatus),
-    },
-    {
-      type: 'natixis' as const, name: 'Natixis Interépargne', provider: 'Natixis Interépargne',
-      active: natixisStatus?.isActive ?? false, lastSyncedAt: natixisStatus?.lastSyncCompletedAt ?? null,
-      hasSession: natixisStatus != null && natixisStatus.syncStatus !== 'IDLE',
-      failed: natixisStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(natixisStatus?.syncStatus),
-    },
-    {
-      type: 'cic' as const, name: 'CIC (livrets)', provider: 'CIC',
-      active: cicStatus?.isActive ?? false, lastSyncedAt: cicStatus?.lastSyncCompletedAt ?? null,
-      hasSession: cicStatus != null && cicStatus.syncStatus !== 'IDLE',
-      failed: cicStatus?.syncStatus === 'FAILED',
-      running: isJobRunning(cicStatus?.syncStatus),
-      canReconnect: cicStatus?.canReconnect === true,
-    },
-  ], [cicStatus, cmesStatus, natixisStatus, amexStatus, corumStatus, sofidyStatus, louveStatus, amundiStatus, fortuneoStatus, boursoStatus, caisseEpargneStatus, banquePopulaireStatus, lbpStatus, bnpStatus, bourseDirectStatus, degiroStatus, ibkrStatus, simplefinStatus, wiseStatus])
+    sidecarRow('cmes', 'Crédit Mutuel / CIC Épargne Salariale', 'Crédit Mutuel Épargne Salariale', cmesStatus),
+    sidecarRow('natixis', 'Natixis Interépargne', 'Natixis Interépargne', natixisStatus),
+    // Crédit Mutuel also names Enable Banking accounts: only match CIC by name.
+    sidecarRow('cic', 'CIC / Crédit Mutuel (livrets)', 'CIC', cicStatus),
+  ], [cicStatus, cmesStatus, natixisStatus, amexStatus, corumStatus, sofidyStatus, premiereBriqueStatus, louveStatus, amundiStatus, fortuneoStatus, boursoStatus, caisseEpargneStatus, banquePopulaireStatus, lbpStatus, bnpStatus, bourseDirectStatus, degiroStatus, ibkrStatus, simplefinStatus, wiseStatus, yomoniStatus])
 
   // Memoized so its identity is stable across renders — the sync callbacks depend on it.
   const connections = useMemo<SyncConnection[]>(() => {
@@ -348,7 +319,8 @@ export function useSyncConnections() {
       list.push({ ...c, viewKey, category: entry?.category ?? 'banks', logo: c.logo ?? entry?.logo ?? null })
     }
     banks?.filter(b => b.status !== 'CREATED').forEach(b => push({
-      id: `bank-${b.id}`, providerType: 'bank', name: b.institutionName, status: b.status,
+      id: `bank-${b.id}`, providerType: 'bank', name: b.institutionName,
+      status: b.errorCode === 'ENABLE_BANKING_NO_ACCOUNTS' ? 'NO_ACCOUNTS' : b.status,
       lastSyncedAt: b.lastSyncedAt, syncId: b.id,
       // The connection carries no logo; the accounts it created do (Enable Banking catalog).
       logo: accounts?.find(a => a.provider === b.institutionName && a.logoUrl)?.logoUrl ?? null,
@@ -368,6 +340,7 @@ export function useSyncConnections() {
         id: 'tr', providerType: 'tr', name: 'Trade Republic',
         status: trActive ? 'active' : 'SESSION_EXPIRED',
         lastSyncedAt: trAccount?.lastSyncedAt ?? null,
+        running: isJobRunning(trStatus?.syncStatus),
       })
     }
     for (const provider of sessionProviders) {
@@ -388,8 +361,8 @@ export function useSyncConnections() {
         // A failure is not automatically a credential problem -- a Flex outage or a rate limit
         // clears on its own -- so a failed-but-live session keeps its retry button. Only a
         // session that is gone, or one the provider explicitly flags, goes to its view.
-        needsReauth: !provider.active || provider.reauth === true,
-        canReconnect: provider.canReconnect,
+        needsReauth: !provider.active || ('reauth' in provider && provider.reauth === true),
+        canReconnect: 'canReconnect' in provider && provider.canReconnect,
         running: 'running' in provider && provider.running === true,
         logo: providerLogoUrl(provider.provider),
       })
@@ -410,7 +383,7 @@ export function useSyncConnections() {
       })
     }
     return list
-  }, [banks, exchanges, wallets, hasTrAccount, accounts, trActive, hasRevolutAccount, revolutRemembered, revolutStatus?.lastSyncedAt, finaryStatus, sessionProviders])
+  }, [banks, exchanges, wallets, hasTrAccount, accounts, trActive, trStatus?.syncStatus, hasRevolutAccount, revolutRemembered, revolutStatus?.lastSyncedAt, finaryStatus, sessionProviders])
 
   return {
     connections,
@@ -455,11 +428,13 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
   const syncIbkrMutation = useSyncIbkr()
   const syncSimplefinMutation = useSyncSimplefin()
   const syncWiseMutation = useSyncWise()
+  const syncYomoniMutation = useSyncYomoni()
   const startRevolutMutation = useStartRevolutSync()
   const confirmRevolutMutation = useConfirmRevolutSync()
   const syncAmexMutation = useProviderSync('amex')
   const syncCorumMutation = useProviderSync('corum')
   const syncSofidyMutation = useProviderSync('sofidy')
+  const syncPremiereBriqueMutation = useProviderSync('premiereBrique')
   const syncLouveMutation = useSyncLouve()
   const syncCmesMutation = useProviderSync('cmes')
   const syncNatixisMutation = useProviderSync('natixis')
@@ -522,10 +497,20 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
 
     switch (connection.providerType) {
       case 'bank':
-        if (connection.syncId !== undefined) retryBankMutation.mutate(connection.syncId, generic)
+        if (connection.syncId !== undefined) retryBankMutation.mutate(connection.syncId, {
+          ...generic,
+          onError: (err: unknown) => {
+            // The refetched status turns the row NO_ACCOUNTS, which explains itself.
+            if (getErrorCode(err) === 'ENABLE_BANKING_NO_ACCOUNTS') clearRowError(id)
+            else generic.onError(err)
+          },
+        })
         break
       case 'exchange':
-        if (connection.syncId !== undefined) syncExchangeMutation.mutate(connection.syncId, generic)
+        if (connection.syncId !== undefined) {
+          syncExchangeMutation.mutate(connection.syncId,
+            rowCallbacks(err => formatCryptoExchangeError(err, t, 'common.errors.serverError')))
+        }
         break
       case 'wallet':
         if (connection.syncId !== undefined) syncWalletMutation.mutate(connection.syncId, generic)
@@ -557,9 +542,13 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
       case 'ibkr': syncIbkrMutation.mutate(undefined, generic); break
       case 'simplefin': syncSimplefinMutation.mutate(undefined, generic); break
       case 'wise': syncWiseMutation.mutate(undefined, generic); break
+      case 'yomoni':
+        syncYomoniMutation.mutate(undefined, rowCallbacks(err => formatYomoniError(err, t, 'sync.yomoni.errors.syncFailed')))
+        break
       case 'amex': syncAmexMutation.mutate(undefined, generic); break
       case 'corum': syncCorumMutation.mutate(undefined, generic); break
       case 'sofidy': syncSofidyMutation.mutate(undefined, generic); break
+      case 'premiere-brique': syncPremiereBriqueMutation.mutate(undefined, generic); break
       case 'louve': syncLouveMutation.mutate(undefined, generic); break
       case 'cmes': syncCmesMutation.mutate(undefined, generic); break
       case 'natixis': syncNatixisMutation.mutate(undefined, generic); break
@@ -593,8 +582,8 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
   }, [
     retryBankMutation, syncExchangeMutation, syncWalletMutation, syncTrMutation, syncBoursoMutation,
     syncCaisseEpargneMutation, syncBanquePopulaireMutation, syncLbpMutation, syncBnpMutation, syncAmundiMutation, syncFortuneoMutation, syncBourseDirectMutation,
-    syncDegiroMutation, syncIbkrMutation, syncSimplefinMutation, syncWiseMutation, startRevolutMutation, syncAmexMutation,
-    syncCorumMutation, syncSofidyMutation, syncLouveMutation, syncCmesMutation, syncNatixisMutation, syncCicMutation, queryClient, t,
+    syncDegiroMutation, syncIbkrMutation, syncSimplefinMutation, syncWiseMutation, syncYomoniMutation, startRevolutMutation, syncAmexMutation,
+    syncCorumMutation, syncSofidyMutation, syncPremiereBriqueMutation, syncLouveMutation, syncCmesMutation, syncNatixisMutation, syncCicMutation, queryClient, t,
     clearSyncing, markSynced, setRowError, clearRowError, onTrSessionDead,
   ])
 
@@ -641,6 +630,8 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
   // keep their own button. The batch calls `syncInPlace` directly, so it can never navigate.
   const isBatchSyncable = useCallback((c: SyncConnection) =>
     !ownTab(c, revolutRemembered) && !(c.providerType === 'tr' && !trActive)
+    // Only a new consent can share accounts with an empty Enable Banking session.
+    && c.status !== 'NO_ACCOUNTS'
   , [trActive, revolutRemembered])
 
   const batchable = useMemo(() => connections.filter((c) => isBatchSyncable(c)), [connections, isBatchSyncable])
@@ -657,11 +648,18 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
     if (connection.syncId === undefined) return
     reconnectBankMutation.mutate(connection.syncId, {
       onSuccess: (data) => {
-        if (data.authLink) window.location.href = data.authLink
+        clearRowError(connection.id)
+        if (!data.authLink) return
+        // Never follow a non-HTTP link (javascript:, data:) the server would hand back.
+        if (!isHttpUrl(data.authLink)) {
+          setRowError(connection.id, t('sync.banks.initiateError'))
+          return
+        }
+        window.location.href = data.authLink
       },
       onError: (err: unknown) => setRowError(connection.id, formatApiError(err, t, 'sync.banks.initiateError')),
     })
-  }, [reconnectBankMutation, setRowError, t])
+  }, [reconnectBankMutation, setRowError, clearRowError, t])
 
   const batchDone = batchIds.filter(id => !syncingIds.has(id)).length
   // A row also spins while its server-side job is queued or running, whoever started it.
@@ -670,6 +668,8 @@ export function useConnectionSync({ connections, trActive, revolutRemembered, on
     return running.length ? new Set([...syncingIds, ...running]) : syncingIds
   }, [connections, syncingIds])
   return {
+    /** A sync or a bank reconnect is in flight: the modal must stay mounted until it ends. */
+    active: busyIds.size > 0 || reconnectBankMutation.isPending,
     syncingIds: busyIds,
     syncedIds,
     rowErrors,

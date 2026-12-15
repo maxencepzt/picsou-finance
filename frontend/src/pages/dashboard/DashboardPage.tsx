@@ -11,13 +11,15 @@ import { KpiTile } from '@/components/shared/KpiTile'
 import { PageHeader } from '@/components/shared/PageHeader'
 import { NetWorthChart } from '@/components/shared/NetWorthChart'
 import { LoadingSkeleton } from '@/components/shared/LoadingSkeleton'
+import { ErrorState } from '@/components/shared/ErrorState'
 import { TimeRangeSelector, type TimeRange } from '@/components/shared/TimeRangeSelector'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { formatPercent } from '@/lib/utils'
+import { formatPercent, toLocalIsoDate } from '@/lib/utils'
 import { liquidityOf } from '@/lib/asset-classes'
 import { AllocationCard } from './AllocationCard'
 import { AttentionCard } from './AttentionCard'
+import { FavouriteAccounts } from './FavouriteAccounts'
 import { GoalsCard } from './GoalsCard'
 import { HealthCard } from './HealthCard'
 import { LiquidityCard } from './LiquidityCard'
@@ -32,7 +34,9 @@ type WealthMode = 'net' | 'gross' | 'financial'
 // metals are tangible movables; OTHER has an unknown nature and must not inflate
 // the figure by default. A peer loan is a real asset but neither liquid nor
 // invested, so it counts in net and gross wealth only. SCPI stays in: a share
-// of a real-estate fund is an intangible, exchangeable security.
+// of a real-estate fund is an intangible, exchangeable security. CROWDFUNDING stays in
+// too: a bond on a project is money the member placed to earn a return, unlike a loan
+// to someone they know.
 const EXCLUDED_FINANCIAL = new Set(['CHECKING', 'LOAN', 'REAL_ESTATE', 'PRECIOUS_METALS', 'PEER_LOAN', 'OTHER'])
 
 const RANGE_MONTHS: Record<TimeRange, number> = { '24H': 1, '7D': 1, '1M': 1, '3M': 3, YTD: 12, '1Y': 12, ALL: 1200 }
@@ -40,7 +44,7 @@ const RANGE_MONTHS: Record<TimeRange, number> = { '24H': 1, '7D': 1, '1M': 1, '3
 function rangeStart(range: TimeRange, now: Date): string | undefined {
   const from = (() => {
     switch (range) {
-      case '24H': return new Date(now.getTime() - 24 * 60 * 60 * 1000)
+      case '24H': return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1)
       case '7D': return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7)
       case '1M': return new Date(now.getFullYear(), now.getMonth() - 1, now.getDate())
       case '3M': return new Date(now.getFullYear(), now.getMonth() - 3, now.getDate())
@@ -49,7 +53,8 @@ function rangeStart(range: TimeRange, now: Date): string | undefined {
       default: return null
     }
   })()
-  return from ? from.toISOString().slice(0, 10) : undefined
+  // A local calendar date: toISOString() would shift it a day back east of UTC.
+  return from ? toLocalIsoDate(from) : undefined
 }
 
 /** First and last value of a history series: the change it shows over its own span. */
@@ -66,7 +71,8 @@ export function DashboardPage() {
   const [wealthMode, setWealthMode] = useState<WealthMode>('net')
   const [now] = useState(() => new Date())
 
-  const { data, isLoading } = useDashboard(range)
+  // Not keyed by range: the curve has its own history query, so a range switch must not refetch the whole dashboard.
+  const { data, isLoading, isError, refetch } = useDashboard()
   const income = usePassiveIncome()
   const { data: cycle } = useCashflow('CYCLE')
 
@@ -108,7 +114,22 @@ export function DashboardPage() {
   const { data: history } = useHistory(chartAccountIds, RANGE_MONTHS[range])
   const { data: monthHistory } = useHistory(allAccountIds, 1)
   const { data: intraday } = useNetWorthIntraday(chartAccountIds, range === '24H')
-  const { data: pnlData } = usePnl(investmentAccountIds, rangeStart(range, now))
+  const pnlFromDate = rangeStart(range, now)
+  const { data: pnlData } = usePnl(investmentAccountIds, pnlFromDate)
+  const holdingAccountIds = useMemo(
+    () => new Set(data?.assets.filter(d => d.hasHoldings).map(d => d.accountId) ?? []),
+    [data],
+  )
+
+  // A failed load is not an endless skeleton.
+  if (isError) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title={t('dashboard.title')} />
+        <ErrorState title={t('common.error')} onRetry={() => void refetch()} />
+      </div>
+    )
+  }
 
   if (isLoading || !data) {
     return <LoadingSkeleton />
@@ -213,6 +234,8 @@ export function DashboardPage() {
           footer={t('dashboard.kpi.availableHint')}
         />
       </div>
+
+      <FavouriteAccounts holdingAccountIds={holdingAccountIds} pnlFromDate={pnlFromDate} />
 
       {/* Evolution + allocation */}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">

@@ -47,6 +47,12 @@ cookie keeps its own domain and path.
 
 ### `POST /accounts`
 
+If the cached token has at most 100 seconds left, request a new one before
+starting the import. A successful exchange can rotate existing cookie values.
+In that case the response includes `sessionState` for the backend to encrypt.
+If collection subsequently fails, HTTP 200 carries only `sessionState` and
+`collectionError`. A refused bank session returns HTTP 401 without a renewal.
+
 Token via the same replay chain and in-memory cache as `/token-check`, then
 GET-only calls on `https://www.rs-ext-bad-ce.caisse-epargne.fr` with
 `Authorization: Bearer <token>` and `Accept: application/json`:
@@ -60,7 +66,7 @@ Supported products, from `productFamilyPFM.code` / `subProductFamilyPFM.code`
 
 | Family / sub | `kind` | `externalId` |
 | --- | --- | --- |
-| `1` | `CURRENT_ACCOUNT` | `contractPfmId` |
+| `1` | `CURRENT_ACCOUNT` | `contractPfmId`; with an explicit null `contractPfmId`, listed in `unsupported` (keyed by `contract:<contractId.id>`) |
 | `3` / `01` (or label `LIVRET A` without a sub code) | `LIVRET_A` | `contractPfmId` |
 | `3` / `28` | `LDDS` | `contractPfmId` |
 | `3` / `04` | `PEL` (observed live 2026-11-06) | `contractPfmId`; without one, listed in `unsupported` |
@@ -246,9 +252,9 @@ the web front, 2026-10-15, Millevie PER on `www.espace-assurances-de-personnes.c
    with the same headers plus `iw4-jwt-token`. The JSON holds `donneesContrat` and
    `detailContratVie`.
 
-No cookie is sent to either host and no redirect is followed. A 401 on the PER chain evicts
-the PER token and retries once; a second one leaves only the PER unavailable, since the main
-token already proved the session alive. A 403 is an upstream failure, never a replay.
+No cookie is sent to either host and no redirect is followed. A 401 from the insurer
+evicts the PER token and allows one retry. A second 401 or a refusal to issue the
+PER token leaves only the PER unavailable. A 403 is an upstream failure.
 
 Each owned support carries its ISIN (`codeIsin`), units, NAV and NAV date, so the application
 can reprice it between syncs. `detailProduit.supports` is the product catalogue (about a
@@ -275,7 +281,9 @@ still fails the whole import, and so does the overall deadline.
 When the synthesis or the current account fails, the import logs a line naming the step
 and the cause, so a 502 can be told apart without a debug build: `accounts fetch failed:
 <code> stage=<synthesis|transactions|serialisation> cause=<status-NNN|too-large|<httpx
-exception class>|format|page-cap>`. A current account the parser or the serialiser rejects logs
+exception class>|format|page-cap>`. A synthesis payload the parser rejects logs
+`synthesis unreadable: code=<code> rejected=<field path>` just before it (field names and
+positions only, never a value). A current account the parser or the serialiser rejects logs
 `accounts import rejected: <code>` or `accounts serialisation rejected: <type>` just before
 it. No URL, body, identifier or token is logged, and the transport exception's message is
 never printed (it can quote a URL). The one exception is the diagnostic line of a contract
@@ -292,7 +300,7 @@ bank files them under another id, the import fails with
 
 - SSRF guard: authorize, token, SAML and the `action` URLs returned by the bank must be `https` on `*.caisse-epargne.fr` (default port, no userinfo, no apex), or on exactly one of the two home-loan hosts `www.as-ext-bad-me.bpce.fr` and `www.rs-ext-bad-me.bpce.fr` (never a wildcard on `bpce.fr`). A URL that fails is rejected before any request is sent. Redirects are never followed.
 - Finite timeouts (10 s connect, 25 s per request), response bodies capped at 1 MiB, the httpx client is always closed.
-- Cookies, SAML payloads, codes, tokens and authorize parameters are never logged or returned. The access token lives only in an in-memory cache until `expires_in - 30 s` (at most 64 entries) and is never returned by the API.
+- Never log cookies, SAML payloads, codes, tokens or authorize parameters. Only `/complete` and `/accounts` return session state to the backend. The access token lives only in an in-memory cache until `expires_in - 30 s` (at most 64 entries) and is never returned by the API.
 - Read-only target: the OAuth/SAML replay POSTs and, for `/accounts`, GET data calls only. No balance, account label, IBAN or token is ever logged (the unsupported-contract diagnostic
   logs codes and masked shapes only, see above).
 

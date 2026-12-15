@@ -1,7 +1,7 @@
 import '@testing-library/jest-dom'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
-import { describe, expect, it, vi } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { PortfolioLine } from '@/features/accounts/hooks'
 import type { Account, FeesSummary, Performance } from '@/types/api'
 
@@ -13,7 +13,12 @@ const lines: PortfolioLine[] = [
   { ...base, id: '2-IWDA', name: 'iShares World', ticker: 'IWDA', accountId: 2, accountName: 'CTO', accountType: 'COMPTE_TITRES', valueEur: 55, costBasisEur: 50, pnlEur: 5 },
   { ...base, id: 'cash-aggregated', name: 'Euros', ticker: 'EUR', isCash: true, accountId: null, accountName: 'Courant', accountType: 'CHECKING', valueEur: 999, costBasisEur: null, pnlEur: null },
 ]
-const year = new Date().getFullYear()
+const year = 2026
+beforeAll(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date('2026-07-01T12:00:00Z'))
+})
+afterAll(() => vi.useRealTimers())
 
 vi.mock('@/features/accounts/hooks', () => ({
   usePortfolio: () => ({ data: lines, isLoading: false, isError: false }),

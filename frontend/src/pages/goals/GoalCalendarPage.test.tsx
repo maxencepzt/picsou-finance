@@ -1,5 +1,5 @@
-import '@testing-library/jest-dom'
-import { render, screen, within } from '@testing-library/react'
+import '@testing-library/jest-dom/vitest'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { GoalMonthEntry, GoalProgress } from '@/types/api'
@@ -31,13 +31,19 @@ const months: GoalMonthEntry[] = [
   month('2026-11', null),
 ]
 
-const mutation = () => ({ mutate: vi.fn(), isPending: false })
+const hooks = vi.hoisted(() => ({
+  useGoalMonths: vi.fn(),
+  useSetMonthOverride: vi.fn(),
+  useDeleteMonthOverride: vi.fn(),
+}))
+
+const mutation = () => ({ mutate: vi.fn(), reset: vi.fn(), isPending: false })
 
 vi.mock('@/features/goals/hooks', () => ({
   useGoal: () => ({ data: goal, isLoading: false, error: null }),
-  useGoalMonths: () => ({ data: months, isLoading: false }),
-  useSetMonthOverride: mutation,
-  useDeleteMonthOverride: mutation,
+  useGoalMonths: hooks.useGoalMonths,
+  useSetMonthOverride: hooks.useSetMonthOverride,
+  useDeleteMonthOverride: hooks.useDeleteMonthOverride,
   useSetManualContribution: mutation,
   useDeleteManualContribution: mutation,
   useExtendGoalHistory: mutation,
@@ -49,6 +55,9 @@ const { GoalCalendarPage } = await import('./GoalCalendarPage')
 const scrolledIntoView: Element[] = []
 
 beforeEach(() => {
+  hooks.useGoalMonths.mockReturnValue({ data: months, isLoading: false })
+  hooks.useSetMonthOverride.mockReturnValue(mutation())
+  hooks.useDeleteMonthOverride.mockReturnValue(mutation())
   vi.useFakeTimers({ toFake: ['Date'] })
   vi.setSystemTime(new Date(2026, 9, 31, 12))
   window.matchMedia = vi.fn().mockReturnValue({
@@ -119,5 +128,62 @@ describe('GoalCalendarPage year grid', () => {
 
     const legend = screen.getByText('goals.legendProgress').parentElement!
     expect(within(legend).getByText('goals.legendOvershoot')).toBeInTheDocument()
+  })
+
+  it('treats negative savings on a zero-objective month as 0% rather than achieved', () => {
+    hooks.useGoalMonths.mockReturnValue({
+      data: [{ yearMonth: '2026-10', objective: 0, actual: -200, manualActual: null, override: 0, effective: -200 }],
+      isLoading: false,
+    })
+    renderPage()
+
+    expect(within(monthButton('oct.')).getByText(/0\s%/).style.color).toBe('var(--loss)')
+  })
+
+  it('resets the side panel override input when switching to another month', () => {
+    hooks.useGoalMonths.mockReturnValue({
+      data: [
+        { yearMonth: '2026-08', objective: 1000, actual: 1000, manualActual: null, override: 500, effective: 1000 },
+        { yearMonth: '2026-09', objective: 1000, actual: 900, manualActual: null, override: 800, effective: 900 },
+      ],
+      isLoading: false,
+    })
+    renderPage()
+
+    fireEvent.click(monthButton('août'))
+    expect(screen.getByDisplayValue('500')).toBeInTheDocument()
+
+    fireEvent.click(monthButton('sept.'))
+    expect(screen.getByDisplayValue('800')).toBeInTheDocument()
+    expect(screen.queryByDisplayValue('500')).not.toBeInTheDocument()
+  })
+
+  it('rejects non-finite override amounts, surfaces save errors, and clears sibling mutation errors', () => {
+    const setOverride = { mutate: vi.fn(), reset: vi.fn(), isPending: false, error: new Error('Override failed') }
+    const deleteOverride = { mutate: vi.fn(), reset: vi.fn(), isPending: false, error: null }
+    hooks.useSetMonthOverride.mockReturnValue(setOverride)
+    hooks.useDeleteMonthOverride.mockReturnValue(deleteOverride)
+    hooks.useGoalMonths.mockReturnValue({
+      data: [{ yearMonth: '2026-08', objective: 1000, actual: 1000, manualActual: null, override: 500, effective: 1000 }],
+      isLoading: false,
+    })
+    renderPage()
+
+    fireEvent.click(monthButton('août'))
+    expect(screen.getByRole('alert')).toHaveTextContent('Override failed')
+
+    fireEvent.click(screen.getByRole('button', { name: 'goals.resetOverride' }))
+    expect(setOverride.reset).toHaveBeenCalledTimes(1)
+    expect(deleteOverride.mutate).toHaveBeenCalledWith({ id: 2, ym: '2026-08' })
+
+    fireEvent.change(screen.getByDisplayValue('500'), { target: { value: '9'.repeat(400) } })
+    fireEvent.click(screen.getByRole('button', { name: 'goals.saveOverride' }))
+    expect(setOverride.mutate).not.toHaveBeenCalled()
+
+    deleteOverride.reset.mockClear()
+    fireEvent.change(screen.getByDisplayValue('9'.repeat(400)), { target: { value: '600' } })
+    fireEvent.click(screen.getByRole('button', { name: 'goals.saveOverride' }))
+    expect(deleteOverride.reset).toHaveBeenCalled()
+    expect(setOverride.mutate).toHaveBeenCalledWith({ id: 2, ym: '2026-08', amount: 600 })
   })
 })

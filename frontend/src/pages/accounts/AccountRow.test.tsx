@@ -25,7 +25,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals())
 
 const HOUR = 60 * 60 * 1000
-const NOW = Date.now()
+const NOW = Date.parse('2026-07-01T12:00:00Z')
 
 const baseAccount: Account = {
   id: 1, name: 'Compte Courant BNP', type: 'CHECKING', provider: 'BNP Paribas', currency: 'EUR',

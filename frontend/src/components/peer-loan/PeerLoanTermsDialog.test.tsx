@@ -1,5 +1,5 @@
-import '@testing-library/jest-dom'
-import { beforeAll, describe, it, expect, vi } from 'vitest'
+import '@testing-library/jest-dom/vitest'
+import { afterEach, beforeAll, describe, it, expect, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { PeerLoanTermsDialog } from './PeerLoanTermsDialog'
@@ -116,5 +116,31 @@ describe('PeerLoanTermsDialog rate display', () => {
 
     const submitted = onSubmit.mock.calls[0][0] as { annualRate: number }
     expect(submitted.annualRate).toBeCloseTo(0.029, 10)
+  })
+})
+
+describe('PeerLoanTermsDialog default local date', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  })
+
+  it.each([
+    ['Europe/Paris', '2026-06-14T22:30:00Z', '2026-06-15'],
+    ['America/New_York', '2026-06-15T02:30:00Z', '2026-06-14'],
+  ])('defaults lentAt to the local calendar date in %s', async (tz, instant, expectedDate) => {
+    vi.stubEnv('TZ', tz)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(instant))
+
+    const onSubmit = vi.fn()
+    openDialog({ initial: null, cashAccounts: [cashAccount], onSubmit })
+
+    fireEvent.change(screen.getByLabelText('peerLoan.fields.principal'), { target: { value: '500' } })
+    fireEvent.change(screen.getByLabelText('peerLoan.fields.linkedAccount'), { target: { value: '4' } })
+    fireEvent.click(screen.getByText('common.save'))
+
+    await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ lentAt: expectedDate }))
   })
 })

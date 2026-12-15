@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { TransactionsList } from './TransactionsList'
@@ -18,7 +18,10 @@ beforeAll(() => {
 
 // The sheet navigates to the linked loan; stub the router like the other
 // shared-component tests do.
-vi.mock('react-router', () => ({ useNavigate: () => vi.fn() }))
+vi.mock('react-router', () => ({
+  useNavigate: () => vi.fn(),
+  useLocation: () => ({ pathname: '/accounts/1', search: '' }),
+}))
 
 vi.mock('react-i18next', () => ({
   useTranslation: () => ({
@@ -151,6 +154,24 @@ describe('TransactionsList', () => {
     // A list spanning accounts does not know the row's provider: the synced description stays.
     render(<TransactionsList transactions={[payment]} />)
     expect(screen.getByText('Scheduled payment')).toBeInTheDocument()
+  })
+
+  it('updates search and keyboard selection when the rows or provider change', () => {
+    const rows = [transaction({ type: 'scheduledPayment', description: 'Raw transfer' })]
+    const { rerender } = render(<TransactionsList transactions={rows} accountProvider="CORUM" />)
+    const search = screen.getByRole('textbox')
+    fireEvent.change(search, { target: { value: 'corumLifeOperation' } })
+    expect(screen.getByRole('button')).toHaveTextContent('scheduledPayment')
+    rerender(<TransactionsList transactions={rows} />)
+    expect(screen.getByText('common.noResults')).toBeInTheDocument()
+
+    const replaced = [transaction({ id: 2, merchantLabel: 'Marché', description: 'Raw transfer' })]
+    rerender(<TransactionsList transactions={replaced} />)
+    fireEvent.change(search, { target: { value: 'RAW' } })
+    expect(screen.getByRole('button')).toHaveTextContent('Marché')
+    fireEvent.change(search, { target: { value: 'MARCHÉ' } })
+    fireEvent.keyDown(screen.getByRole('button'), { key: 'Enter' })
+    expect(screen.getByRole('dialog')).toHaveTextContent('Marché')
   })
 
   it('searches the localized fallback description', () => {

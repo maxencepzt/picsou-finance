@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import type { ReactNode } from 'react'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
@@ -6,6 +6,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DashboardData } from '@/types/api'
 
 const allocationCardSpy = vi.hoisted(() => vi.fn<(props: { distribution: unknown[] }) => null>(() => null))
+const favouriteAccountsSpy = vi.hoisted(() =>
+  vi.fn<(props: { holdingAccountIds: ReadonlySet<number>; pnlFromDate?: string }) => null>(() => null),
+)
 
 const hooks = vi.hoisted(() => ({
   useDashboard: vi.fn(),
@@ -26,6 +29,7 @@ vi.mock('@/features/budget/hooks', () => ({ useCashflow: () => ({ data: undefine
 vi.mock('@/features/income/hooks', () => ({ usePassiveIncome: () => ({ totals: { total: 0 } }) }))
 vi.mock('./AllocationCard', () => ({ AllocationCard: allocationCardSpy }))
 vi.mock('./AttentionCard', () => ({ AttentionCard: () => null }))
+vi.mock('./FavouriteAccounts', () => ({ FavouriteAccounts: favouriteAccountsSpy }))
 vi.mock('./GoalsCard', () => ({ GoalsCard: () => null }))
 vi.mock('./HealthCard', () => ({ HealthCard: () => null }))
 vi.mock('./LiquidityCard', () => ({ LiquidityCard: () => null }))
@@ -48,6 +52,9 @@ vi.mock('@/components/shared/NetWorthChart', () => ({ NetWorthChart: () => null 
 vi.mock('@/components/shared/TimeRangeSelector', () => ({ TimeRangeSelector: () => null }))
 vi.mock('@/components/shared/DistributionPie', () => ({ DistributionPie: () => null }))
 vi.mock('@/components/shared/LoadingSkeleton', () => ({ LoadingSkeleton: () => null }))
+vi.mock('@/components/shared/ErrorState', () => ({
+  ErrorState: ({ onRetry }: { onRetry?: () => void }) => <button onClick={onRetry}>common.retry</button>,
+}))
 vi.mock('@/components/shared/HoldingsCard', () => ({ HoldingsCard: () => null }))
 vi.mock('@/components/shared/LiabilitiesCard', () => ({ LiabilitiesCard: () => null }))
 vi.mock('@/components/sync/SyncAllModal', () => ({ SyncAllModal: () => null }))
@@ -272,5 +279,50 @@ describe('DashboardPage financial wealth mode', () => {
     expect(props.distribution.map(d => d.accountId)).toEqual([1, 4])
     expect(props.distribution[0]?.percentage).toBeCloseTo(33.3, 1)
     expect(props.distribution[1]?.percentage).toBeCloseTo(66.7, 1)
+  })
+})
+
+describe('DashboardPage loading and pinned accounts', () => {
+  beforeEach(() => {
+    hooks.useNetWorthIntraday.mockReturnValue({ data: [] })
+    hooks.usePnl.mockReturnValue({ data: undefined })
+    hooks.useHistory.mockReturnValue({ data: [] })
+    hooks.useBankSyncStatus.mockReturnValue({ data: [] })
+    favouriteAccountsSpy.mockClear()
+  })
+
+  it('shows a retryable error instead of an endless skeleton when the dashboard fails to load', () => {
+    const refetch = vi.fn()
+    hooks.useDashboard.mockReturnValue({ data: undefined, isLoading: false, isError: true, refetch })
+    renderDashboard()
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }))
+    expect(refetch).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not key the dashboard request by range, so a range switch does not refetch it', () => {
+    hooks.useDashboard.mockReturnValue({ data: DASHBOARD_DATA, isLoading: false })
+    renderDashboard()
+
+    expect(hooks.useDashboard).toHaveBeenLastCalledWith()
+  })
+
+  it('hands the pinned accounts the holding accounts and the range start', () => {
+    hooks.useDashboard.mockReturnValue({
+      data: {
+        ...DASHBOARD_DATA,
+        assets: [
+          { accountId: 1, name: 'PEA', color: '#1', balanceEur: 1000, percentage: 0, accountType: 'PEA', hasHoldings: true },
+          { accountId: 2, name: 'Livret', color: '#2', balanceEur: 200, percentage: 0, accountType: 'SAVINGS', hasHoldings: false },
+        ],
+      },
+      isLoading: false,
+    })
+    renderDashboard()
+
+    const props = favouriteAccountsSpy.mock.calls.at(-1)?.[0]
+    expect([...(props?.holdingAccountIds ?? [])]).toEqual([1])
+    // The default 1Y range starts on a local calendar date.
+    expect(props?.pnlFromDate).toMatch(/^\d{4}-\d{2}-\d{2}$/)
   })
 })

@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -163,5 +163,14 @@ describe('FinaryTab', () => {
       Array.from(select.options).map((o) => o.value).filter(Boolean)
     expect(offered(ledgerPicker)).toEqual(['10', '20'])
     expect(offered(courantPicker)).toEqual(['20'])
+  })
+
+  it('names the password visibility toggle with aria-label', async () => {
+    apiGet.mockResolvedValue({ data: { connected: false } })
+    renderTab()
+
+    const toggle = await screen.findByRole('button', { name: 'auth.showPassword' })
+    fireEvent.click(toggle)
+    expect(screen.getByRole('button', { name: 'auth.hidePassword' })).toBeInTheDocument()
   })
 })

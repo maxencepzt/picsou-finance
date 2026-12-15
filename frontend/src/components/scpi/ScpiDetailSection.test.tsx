@@ -1,6 +1,6 @@
-import '@testing-library/jest-dom'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import '@testing-library/jest-dom/vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { Account } from '@/types/api'
 import { ScpiDetailSection } from './ScpiDetailSection'
 
@@ -33,6 +33,10 @@ const account: Account = {
 
 beforeEach(() => {
   mutateAsync.mockReset().mockResolvedValue({})
+})
+
+afterEach(() => {
+  cleanup()
 })
 
 describe('ScpiDetailSection fund links', () => {

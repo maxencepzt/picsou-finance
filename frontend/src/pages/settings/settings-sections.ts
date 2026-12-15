@@ -17,8 +17,13 @@ export function settingsSectionHref(id: SettingsSectionId): string {
   return id === 'family' ? '/settings/family' : `/settings?section=${id}`
 }
 
-/** `?section=` of /settings: an unknown or missing value opens the first section. */
-export function resolveSettingsSection(param: string | null): Exclude<SettingsSectionId, 'family'> {
-  const match = SETTINGS_SECTIONS.find((s) => s.id === param && s.id !== 'family')
-  return (match?.id ?? 'appearance') as Exclude<SettingsSectionId, 'family'>
+/**
+ * `?section=` of /settings: an unknown or missing value opens the first section, except on the way
+ * back from an IdP round trip (`resume`, `sso`, `ssoError`), whose outcome Security shows.
+ */
+export function resolveSettingsSection(params: URLSearchParams): Exclude<SettingsSectionId, 'family'> {
+  const match = SETTINGS_SECTIONS.find((s) => s.id === params.get('section') && s.id !== 'family')
+  if (match) return match.id as Exclude<SettingsSectionId, 'family'>
+  if (params.has('resume') || params.has('sso') || params.has('ssoError')) return 'security'
+  return 'appearance'
 }

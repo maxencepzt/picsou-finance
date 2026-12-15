@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from 'react-router'
 import { PageHeader } from '@/components/shared/PageHeader'
 import { ScrollStrip } from '@/components/shared/ScrollStrip'
 import { cn } from '@/lib/utils'
+import { prefetchRoute } from '@/app/route-prefetch'
 import { useUncategorized } from '@/features/budget/hooks'
 import { BUDGET_NAV } from './budget-nav'
 import { BudgetPeriodProvider } from './BudgetPeriodContext'
@@ -35,6 +36,9 @@ export function BudgetLayout() {
               key={section}
               to={to}
               end={end}
+              onMouseEnter={() => prefetchRoute(to ? `/budget/${to}` : '/budget')}
+              onFocus={() => prefetchRoute(to ? `/budget/${to}` : '/budget')}
+              onTouchStart={() => prefetchRoute(to ? `/budget/${to}` : '/budget')}
               className={({ isActive }) =>
                 cn(
                   'inline-flex h-8 items-center gap-1.5 whitespace-nowrap rounded-md px-3 text-sm font-medium transition-[background-color,color]',

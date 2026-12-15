@@ -1,40 +1,46 @@
-import { useState, type ComponentType } from 'react'
+import { Suspense, useState, type ComponentType } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ArrowLeft } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { lazyWithRetry } from '@/lib/chunk-reload'
 import { cn } from '@/lib/utils'
-import { BankSyncTab } from './BankSyncTab'
-import { CryptoExchangeTab } from './CryptoExchangeTab'
-import { CryptoWalletTab } from './CryptoWalletTab'
-import { TradeRepublicTab } from './TradeRepublicTab'
-import { RevolutTab } from './RevolutTab'
-import { IbkrTab } from './IbkrTab'
-import { SimplefinTab } from './SimplefinTab'
-import { FinaryTab } from './FinaryTab'
-import { HomeBankTab } from './HomeBankTab'
-import { BourseDirectTab } from './BourseDirectTab'
-import { AccountsVisibilityTab } from './AccountsVisibilityTab'
-import { DegiroTab } from './DegiroTab'
-import { AmundiTab } from './AmundiTab'
-import { CmesTab } from './CmesTab'
-import { CicTab } from './CicTab'
-import { LbpTab } from './LbpTab'
-import { BnpTab } from './BnpTab'
-import { NatixisTab } from './NatixisTab'
-import { AmexTab } from './AmexTab'
-import { CorumTab } from './CorumTab'
-import { SofidyTab } from './SofidyTab'
-import { LouveTab } from './LouveTab'
-import { BoursoTab } from './BoursoTab'
-import { CaisseEpargneTab } from './CaisseEpargneTab'
-import { BanquePopulaireTab } from './BanquePopulaireTab'
-import { WiseTab } from './WiseTab'
-import { FortuneoTab } from './FortuneoTab'
-import { ActualBudgetTab } from './ActualBudgetTab'
+import { PanelLoading } from '@/components/sync/ProviderPanel'
 import { VISIBILITY_VIEW, catalogEntry, type ViewKey } from './catalog'
 import { SyncLine } from './ConnectionRow'
 import { ProviderMark } from '@/components/shared/ProviderMark'
 import { needsReconnect, useSyncConnections } from './use-sync-connections'
+
+// Each panel is its own chunk: opening /sync loads the overview, not thirty connectors.
+const BankSyncTab = lazyWithRetry(() => import('./BankSyncTab').then((m) => ({ default: m.BankSyncTab })))
+const CryptoExchangeTab = lazyWithRetry(() => import('./CryptoExchangeTab').then((m) => ({ default: m.CryptoExchangeTab })))
+const CryptoWalletTab = lazyWithRetry(() => import('./CryptoWalletTab').then((m) => ({ default: m.CryptoWalletTab })))
+const TradeRepublicTab = lazyWithRetry(() => import('./TradeRepublicTab').then((m) => ({ default: m.TradeRepublicTab })))
+const RevolutTab = lazyWithRetry(() => import('./RevolutTab').then((m) => ({ default: m.RevolutTab })))
+const IbkrTab = lazyWithRetry(() => import('./IbkrTab').then((m) => ({ default: m.IbkrTab })))
+const SimplefinTab = lazyWithRetry(() => import('./SimplefinTab').then((m) => ({ default: m.SimplefinTab })))
+const YomoniTab = lazyWithRetry(() => import('./YomoniTab').then((m) => ({ default: m.YomoniTab })))
+const FinaryTab = lazyWithRetry(() => import('./FinaryTab').then((m) => ({ default: m.FinaryTab })))
+const HomeBankTab = lazyWithRetry(() => import('./HomeBankTab').then((m) => ({ default: m.HomeBankTab })))
+const BourseDirectTab = lazyWithRetry(() => import('./BourseDirectTab').then((m) => ({ default: m.BourseDirectTab })))
+const AccountsVisibilityTab = lazyWithRetry(() => import('./AccountsVisibilityTab').then((m) => ({ default: m.AccountsVisibilityTab })))
+const DegiroTab = lazyWithRetry(() => import('./DegiroTab').then((m) => ({ default: m.DegiroTab })))
+const AmundiTab = lazyWithRetry(() => import('./AmundiTab').then((m) => ({ default: m.AmundiTab })))
+const CmesTab = lazyWithRetry(() => import('./CmesTab').then((m) => ({ default: m.CmesTab })))
+const CicTab = lazyWithRetry(() => import('./CicTab').then((m) => ({ default: m.CicTab })))
+const LbpTab = lazyWithRetry(() => import('./LbpTab').then((m) => ({ default: m.LbpTab })))
+const BnpTab = lazyWithRetry(() => import('./BnpTab').then((m) => ({ default: m.BnpTab })))
+const NatixisTab = lazyWithRetry(() => import('./NatixisTab').then((m) => ({ default: m.NatixisTab })))
+const AmexTab = lazyWithRetry(() => import('./AmexTab').then((m) => ({ default: m.AmexTab })))
+const CorumTab = lazyWithRetry(() => import('./CorumTab').then((m) => ({ default: m.CorumTab })))
+const SofidyTab = lazyWithRetry(() => import('./SofidyTab').then((m) => ({ default: m.SofidyTab })))
+const PremiereBriqueTab = lazyWithRetry(() => import('./PremiereBriqueTab').then((m) => ({ default: m.PremiereBriqueTab })))
+const LouveTab = lazyWithRetry(() => import('./LouveTab').then((m) => ({ default: m.LouveTab })))
+const BoursoTab = lazyWithRetry(() => import('./BoursoTab').then((m) => ({ default: m.BoursoTab })))
+const CaisseEpargneTab = lazyWithRetry(() => import('./CaisseEpargneTab').then((m) => ({ default: m.CaisseEpargneTab })))
+const BanquePopulaireTab = lazyWithRetry(() => import('./BanquePopulaireTab').then((m) => ({ default: m.BanquePopulaireTab })))
+const WiseTab = lazyWithRetry(() => import('./WiseTab').then((m) => ({ default: m.WiseTab })))
+const FortuneoTab = lazyWithRetry(() => import('./FortuneoTab').then((m) => ({ default: m.FortuneoTab })))
+const ActualBudgetTab = lazyWithRetry(() => import('./ActualBudgetTab').then((m) => ({ default: m.ActualBudgetTab })))
 
 /** Each `?tab=` key and the panel its view renders; the type makes a catalog entry without one a compile error. */
 const VIEW_PANELS: Record<ViewKey, ComponentType> = {
@@ -51,6 +57,7 @@ const VIEW_PANELS: Record<ViewKey, ComponentType> = {
   degiro: DegiroTab,
   ibkr: IbkrTab,
   simplefin: SimplefinTab,
+  yomoni: YomoniTab,
   amundi: AmundiTab,
   cmes: CmesTab,
   natixis: NatixisTab,
@@ -61,6 +68,7 @@ const VIEW_PANELS: Record<ViewKey, ComponentType> = {
   amex: AmexTab,
   corum: CorumTab,
   sofidy: SofidyTab,
+  'premiere-brique': PremiereBriqueTab,
   louve: LouveTab,
   actual: ActualBudgetTab,
   finary: FinaryTab,
@@ -127,7 +135,9 @@ export function ProviderView({ viewKey, onBack }: { viewKey: string; onBack: () 
         </div>
       </header>
       <section aria-label={name}>
-        <Panel />
+        <Suspense fallback={<PanelLoading />}>
+          <Panel />
+        </Suspense>
       </section>
     </div>
   )

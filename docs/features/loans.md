@@ -1,6 +1,6 @@
 # Feature: Loan accounts (LOAN type)
 
-> Last updated: 2026-11-03
+> Last updated: 2026-11-30
 
 ## Sign convention
 
@@ -50,15 +50,15 @@ remaining capital from the formula. As a result, the historical balance chart sh
 
 ### Key files
 
-- `backend/src/main/java/com/picsou/model/Debt.java` — entity (now includes `insuranceMonthly`, `fileFees`)
-- `backend/src/main/java/com/picsou/service/LoanAmortizationService.java` — formula + records
+- `backend-rs/src/ledger/loans.rs` — entity (now includes `insuranceMonthly`, `fileFees`)
+- `backend-rs/src/ledger/loans.rs` — formula + records
   (`LoanInstallment`, `LoanSummary`, `LoanScheduleResponse`)
-- `backend/src/main/java/com/picsou/service/AccountService.java`
+- `AccountService.java`
   - `liveBalanceEur` — branched for LOAN to return the (positive) remaining capital
   - `signedLiveBalanceEur` — applies the liability sign (LOAN → negative) for net-worth sums
   - `getLoanSummary(id, memberId)` — loads the Debt, validates type, delegates to amortization service
-- `backend/src/main/java/com/picsou/controller/AccountController.java` — `GET /accounts/{id}/loan-summary`
-- `backend/src/main/resources/db/migration/V27__loan_extra_fields.sql` — adds `insurance_monthly`, `file_fees`
+- `backend-rs/src/accounts/service.rs` — `GET /accounts/{id}/loan-summary`
+- `backend-rs/migrations/V27__loan_extra_fields.sql` — adds `insurance_monthly`, `file_fees`
 - `frontend/src/components/loan/LoanDetailSection.tsx` — orchestrator: the amortisation curve
   beside `LoanProgressCard` (capital repaid, installments, and one monthly payment split into
   capital / interest / insurance on the chart ramp), then the cost summary as three tiles. The
@@ -114,8 +114,19 @@ BalanceSnapshot persisted  →  historical balance chart steps down monthly
 
 ## Gotchas / Pitfalls
 
+- **`GET /api/accounts/{id}/loan-summary` weighs money fields by the viewer's ownership share.**
+  Co-owners can read the endpoint (`access::require_readable`) and `LoanScheduleResponse::weigh`
+  scales every monetary figure in both `summary` and `schedule` (installment, capital, interest,
+  insurance, remaining balance, fees and totals) via `access::weigh` rounded to 2 decimal places
+  (`HALF_UP`), while keeping installment counts, dates and `capitalRepaidPct` unchanged. Each
+  field is weighed on its own, as the dashboard and real-estate summaries do, so weighed parts
+  can differ from a weighed total by 0.01. A 100%
+  share returns the computed schedule unmodified; a 0%-share owner still reads `200` with zeroed
+  money amounts and intact progress metadata. Changing the split via `useUpdateOwnership`
+  invalidates `['loan-summary', id]` so the loan detail cards refresh immediately.
 - **A computed monthly payment includes the insurance.** `monthlyPayment` is the whole installment; the schedule subtracts `insuranceMonthly` from it before amortising. A user-entered payment already includes the insurance, a computed annuity does not, so `LoanAmortizationService` adds it when it computes the payment itself. Before that, every installment under-amortised the capital by the insurance and the last installment absorbed the shortfall. `resolveMonthlyPayment` follows the same rule, so the dashboard's liabilities card and the XLSX export's monthly total show the same installment as the loan page.
 - **A `Debt` without a start and an end date has no schedule.** `computeRemainingBalance` then answers the borrowed amount, not what is owed, so `AccountService.valuation` and `RealEstateSummaryService` check `LoanAmortizationService.hasSchedule` first and fall back to the balance stored on the loan account.
+- **Multi-currency loans compute in native currency and convert once to EUR.** `Debt` fields (`borrowedAmount`, `monthlyPayment`, `insuranceMonthly`, `fileFees`) and `account.current_balance` are stored in the loan account's currency (e.g., `USD`, `CHF`, `GBP`). `valuation::valuation` and `valuation::valuation_from_batch` compute any scheduled remaining capital in native currency first, then convert both `live_eur` and `invested_eur` via `PriceRead::to_eur` (so initial and daily balance snapshots persist EUR values). `PriceNeeds::account` / `PriceNeeds::of` include the loan account's currency so FX rates are prefetched before opening write transactions. On the dashboard, `monthlyPayment` and `totalMonthlyPayment` are converted to EUR before share weighting, while `percentPaid` is computed directly in native currency (`(borrowedAmount - remainingNative) / borrowedAmount`) so FX rates cannot skew repayment progress.
 - **Installment *i* falls *i* months after `startDate`, each clamped to its own month.** The due
   day is `startDate`'s, except when `startDate` is the last day of its month and `endDate` falls on
   a later day: `startDate` was then clamped (a loan due on the 31st whose first installment is
@@ -124,6 +135,10 @@ BalanceSnapshot persisted  →  historical balance chart steps down monthly
 - **The last installment absorbs the rounding residue.** With BigDecimal precision and scale 2,
   240 monthly capitals do not sum exactly to the borrowed amount; the service forces the
   last installment to bring `remainingBalance` to zero.
+- **A schedule has at most 1,200 installments (100 years).** Terms above that, or a negative
+  amortisation (a payment below the interest) whose balance outgrows `Decimal`, answer `400` on
+  `PUT /api/accounts/{id}/debt` and `GET /api/accounts/{id}/loan-summary` instead of building an
+  unbounded schedule or failing with a `500`.
 - **`liveBalanceEur` returns POSITIVE for LOAN; only aggregation negates.** See the
   "Sign convention" section above — the dashboard "Total liabilities" card adds the positive
   value to liabilities and subtracts liabilities from assets.
@@ -153,11 +168,8 @@ BalanceSnapshot persisted  →  historical balance chart steps down monthly
 
 ## Tests
 
-- `LoanAmortizationServiceTest` — zero rate, computed monthly payment, paid installments from
-  asOf date, capitalRepaidPct, insurance split, totalCost includes fileFees, finished loan,
-  not-yet-started loan, `computeRemainingBalance`, installment dates of a loan due at month end
-- `AccountServiceDeleteTest`, `AccountDeleteUnlinksLoansPostgresTest` — deleting the linked
-  property unlinks the loan, which still reads; `UnlinkLoansFromDeletedAccountsMigrationTest`
-  — `V154` repairs only the links to deleted accounts
-- `AccountControllerLoanTest` — endpoint delegates correctly, propagates 404 (no Debt) and 400
-  (account is not LOAN)
+- `backend-rs/tests/integration/ledger/loans.rs` — schedule formula, paid installments from `asOf`,
+  insurance split, file fees, month-end due dates, overflow/term caps, and `LoanScheduleResponse::weigh`
+  (100% identity, 50%, fractional HALF_UP rounding, 0%)
+- `backend-rs/tests/integration/accounts/reads.rs` — `GET /api/accounts/{id}/loan-summary` error cases
+  and ownership-share weighting (50/50 owner & co-owner reads, stranger 404, 100% restored, 0%-share owner)

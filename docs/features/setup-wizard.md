@@ -1,6 +1,6 @@
 # Feature: First-launch Setup Wizard
 
-> Last updated: 2026-11-04 (first admin through the SSO admin group; `SecretBootstrap` generates the secrets)
+> Last updated: 2026-12-13 (Enable Banking key compatibility)
 
 ## Context
 
@@ -27,7 +27,31 @@ The bootstrap runs on two levels.
 setup is complete, and with `410 Gone` after — so a stale browser tab can never re-POST
 admin creation.
 
+### Restoring an archive from the first screen
+
+On a fresh instance (setup not complete, no account), the welcome screen can restore an encrypted
+archive made by `picsou export-archive` or by Settings instead of creating an account:
+`POST /api/setup/import-archive` stages it and the server restarts to apply it. While that is
+pending, `GET /api/setup/status` returns `archiveImport: {"state": "pending"}`, then, once the
+server is back, `done` (with counts) or `failed` (with a `code`). A failed import keeps the
+existing data and the setup state as they were. Usually that is the first screen. If another
+request created an account after the archive was staged, the start rejects the import
+(`TARGET_NOT_EMPTY`), keeps that account, and setup stays where it had advanced to. Details:
+[docker-desktop-archive.md](./docker-desktop-archive.md). On PostgreSQL it needs `PICSOU_SECRETS_DIR`, and a `CRYPTO_ENCRYPTION_KEY` in the environment blocks it.
+
+In the UI, the entry point is a secondary button, "I already use Picsou", under the primary action
+of the first screen: `DesktopWelcomeStep` on desktop and `SetupStepIntro` on Docker. Both render
+`ImportArchiveEntry`, which opens the shared `ImportArchiveDialog` (file, passphrase, upload
+progress, restart wait, then a message for `done` or `failed`). It is shown only while
+`state === PENDING_ADMIN` and hidden in demo mode; `done` sends the user to `/login`.
+
 ### SSO admin step
+
+`GET /api/setup/status` also carries `referenceCurrency`, the ISO 4217 code every converted total
+is expressed in (net worth, snapshots, allocation, budget). It is `EUR` on every instance for now
+(`REFERENCE_CURRENCY` in `setup_auth/setup.rs`): valuation and FX still convert to EUR, so naming
+another currency would only relabel EUR figures. `useSetupStatus` copies it into the app store,
+and `useMoney()` formats any amount given without a currency in it (#849).
 
 `GET /api/setup/status` carries `sso: { enabled, providerName, adminBootstrap }`.
 `adminBootstrap` is `true` whenever `SSO_ADMIN_GROUP` is set. The admin step then shows no
@@ -51,30 +75,30 @@ opened (`POST /api/auth/refresh`) instead of logging in. See [sso-login.md](./ss
 ### Key files
 
 Backend:
-- `backend/src/main/java/com/picsou/controller/SetupController.java` — all `/api/setup/*`
+- `backend-rs/src/setup_auth/` — all `/api/setup/*`
   endpoints (public, rate-limited by Bucket4j).
-- `backend/src/main/java/com/picsou/service/SetupService.java` — state-machine
+- `SetupService.java` — state-machine
   transitions (`PENDING_ADMIN → IN_PROGRESS → COMPLETE`) and admin seeding (`seedAdmin`,
   and `seedSsoAdmin` for the SSO first admin).
-- `backend/src/main/java/com/picsou/service/SetupAuditService.java` — append-only
+- `backend-rs/src/setup_auth/audit.rs` — append-only
   `setup_audit` table writes; swallows its own errors so audit failure never blocks a
   controller response.
-- `backend/src/main/java/com/picsou/service/EnableBankingKeyPairService.java` —
+- `backend-rs/src/setup_auth/enable_banking.rs` —
   idempotent RSA-2048 PEM generation at `/data/keys/enablebanking-private.pem` (POSIX
   `0600`).
-- `backend/src/main/java/com/picsou/service/CryptoKeyGeneratorService.java` —
+- `CryptoKeyGeneratorService.java` —
   idempotent AES-256 key checker/writer. If `CRYPTO_ENCRYPTION_KEY` is already present
   in the running process (the normal bare-metal `.env.local` flow), the wizard treats
   that as configured and does not touch Docker's `/data` path. Otherwise it writes the
   same `/data/.secrets/crypto_key` path as `SecretBootstrap`.
-- `backend/src/main/java/com/picsou/config/SetupFilter.java` — 503/410 gate.
-- `backend/src/main/java/com/picsou/config/DynamicCorsConfigurationSource.java` — reads
+- `SetupFilter.java` — 503/410 gate.
+- `DynamicCorsConfigurationSource.java` — reads
   `cors.allowed-origins` from `app_setting` so the wizard's Security step takes effect
   without a container restart.
-- `backend/src/main/resources/db/migration/V25__setup_state.sql` — conditional seed:
+- `backend-rs/migrations/V25__setup_state.sql` — conditional seed:
   `setup.state='COMPLETE'` for existing installs (admin already present), else
   `'PENDING_ADMIN'`.
-- `backend/src/main/java/com/picsou/config/SecretBootstrap.java`: resolves the secrets from
+- `backend-rs/src/crypto/secrets.rs`: resolves the secrets from
   `PICSOU_SECRETS_DIR` before any bean exists, generating the JWT and encryption keys (Docker
   and bare metal).
 
@@ -104,6 +128,8 @@ Frontend:
   Back / Continue footer.
 - `frontend/src/pages/setup/integrations/SetupStep{BoursoBank,BourseDirect,TradeRepublic,Finary,Crypto}.tsx`
   — the other integration substeps.
+- `frontend/src/pages/setup/components/Import{ArchiveEntry,ArchiveDialog}.tsx` — the archive import
+  from the first screen.
 - `frontend/src/features/setup/{api,hooks,schemas,guards}.tsx` — dedicated axios
   client (no 401 interceptor), react-query hooks, zod schemas, route guards.
 - `frontend/src/stores/setup-flow-store.ts` — Zustand (persisted to sessionStorage) for
@@ -143,6 +169,12 @@ Done → POST /api/setup/complete → auto-login (or session probe after SSO) �
 ```
 
 ### Enable Banking registration and key import
+
+Upgrading the RSA library leaves the stored PKCS#8 key in place. The wizard derives the
+public key from that file when it exists. Both the connection test and the sync connector
+sign with the same validated RSA key, including older two-prime keys whose factors
+differ in bit length. New server-generated keys use the operating
+system's random number generator and retain the RSA-2048 format.
 
 The wizard keeps five substeps. Registration guidance appears before the Application ID
 and key import forms:
@@ -218,7 +250,11 @@ Application ID and PEM form remains possible follow-up work.
 - **Auto-login at the Done screen is best-effort.** If the user refreshes mid-wizard,
   the in-memory credentials are lost; the Done screen then probes the existing session
   (the path an SSO admin always takes) and falls back to the login page if it is gone.
-  setup.state is COMPLETE either way; no data is lost.
+  setup.state is COMPLETE either way; no data is lost. `SetupOnly` keeps `/setup/done`
+  mounted after `POST /api/setup/complete` flips `needsSetup` to `false` only when the
+  user entered `/setup/done` while setup was still needed, so auto-login, the summary,
+  and the CTA can complete; direct visits to `/setup/done` after setup is complete still
+  redirect to `/`.
 - **The "pick integrations" step writes nothing to the DB.** Flags only flip when the
   corresponding sub-step completion endpoint is hit (e.g., `/enablebanking/test`
   returning `ok: true`). This is deliberate: ticking EB but then skipping the substeps
@@ -358,7 +394,10 @@ registration guidance, email-link sign-in, import by default, explicit generatio
 changes, pending imports, credential transport errors, and the success-to-Revolut transition.
 It renders the components with real setup hooks and synthetic responses from the setup API.
 `SetupStepAdmin.test.tsx` and `SetupStepComplete.test.tsx` cover the SSO mode, the
-misconfiguration notice and the session-probe fallback.
+misconfiguration notice, the session-probe fallback, and `/setup/done` completion
+inside the real `SetupOnly`/`RequireSetup` guards (including direct post-setup visits).
+`HelloGreeting.test.tsx` covers the `prefers-reduced-motion: reduce` static greeting
+and automatic intro transition.
 `frontend/src/lib/errors.test.ts` covers transport-error formatting, and
 `frontend/src/i18n/locales-parity.test.ts` checks all four locales.
 

@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { describe, it, expect, vi } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { AiActivitySection } from './AiActivitySection'
@@ -197,6 +197,17 @@ describe('AiActivitySection', () => {
     // rows[0] is thead, rows[1] is first data row
     fireEvent.click(rows[1])
 
+    expect(screen.getByText('Categorize LIDL transaction')).toBeInTheDocument()
+  })
+
+  it('exposes a keyboard-operable expand button with aria-expanded on each row', () => {
+    render(<AiActivitySection />)
+    openDialog()
+
+    const toggle = screen.getAllByRole('row')[1].querySelector('button')!
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText('Categorize LIDL transaction')).toBeInTheDocument()
   })
 

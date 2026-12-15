@@ -27,6 +27,14 @@ never guessed.
    table (bank `BNP`, `brand` carried in the jar). No password, key position, SMS code or customer number is
    stored. A session that expires is renewed by a new login; there is no unattended re-login.
 
+When `/accounts` returns a new cookie jar, Picsou stores it before it checks
+the accounts. Once the bank confirms the member is signed in, the adapter
+captures changed cookies before loading the accounts. A later collection
+failure can return those cookies and the error code together. The original
+brand, landing host and cookie scope must match. A failed login check,
+expired session or blocked browser request cannot renew the session.
+The bank's idle timeout still applies to both BNP Paribas and Hello bank!.
+
 One attempt only: a refused password is never retried, because a wrong attempt counts against the bank's
 lock-out limit.
 
@@ -137,8 +145,13 @@ one redirect at a time, `modules/bnp/pp/browser.py`, `check_redirections`). `cla
 from its URL alone: `error` (`error_code` or `errorCode` query key), `second_factor` (`authentification-forte`,
 `authentForte`), `password` (`mot-de-passe-expire`, `changer-son-mot-de-passe`, `100-connexion`, stage
 `password_expired`, `ACTION_REQUIRED`), `login`, `callback` (a hop in flight: never a verdict, never a second
-factor), `site`, `other`. A page without a session that stays put is read by its shape (a code field = SMS, the
-Cle Digitale wording and no code field = app approval); anything else stops with `MFA_TYPE_UNSUPPORTED`.
+factor), `site`, `other`. A page without a session that stays put is first checked by its DOM for PingFederate's
+mandatory password-renewal form (`form#mcsForm` or the `newPassword` / `confirmNewPassword` /
+`pf.new.pass.positions*` fields served under an opaque `/as/<ID>/...` path), which also stops with `409
+ACTION_REQUIRED` (stage `password_expired`) — both right after the keypad submit and during second-factor
+completion, because Picsou never changes the bank password itself. Otherwise it is read by its shape (a code
+field = SMS, the Cle Digitale wording and no code field = app approval); anything else stops with
+`MFA_TYPE_UNSUPPORTED`.
 
 Seen live (owner-assisted run, 2026-11-09, on `mabanqueprivee.bnpparibas`): the post to
 `/as/<id>/resume/as/authorization.ping` answers 302 to `mabanque.bnpparibas/auth/on-login-ciam` (`code`, `state`),
@@ -171,6 +184,10 @@ title as a length, form ids and field names and types, a few element ids. Names 
 - An account is matched by its external id, then by IBAN across the provider family (BNP Paribas and
   Hello bank! share one platform, and an existing Enable Banking link of the same bank is adopted), so it
   is not duplicated.
+- Transactions are imported through the shared sidecar importer with `SidecarProvider::Bnp` (`bnp:`
+  key prefix in `external_transaction_id`), recognised by `sidecar_import::is_sidecar_key` in both
+  `sidecar_import` and `bank_import` so distinct same-day operations are kept on re-sync and adopted
+  Enable Banking links deduplicate overlapping rows without duplicating them.
 - An incomplete snapshot (`snapshotComplete: false`) fails the whole sync and keeps the previous data:
   nothing is imported and nothing is closed.
 - On a complete snapshot, an imported account (`bnp_` external id, same provider: BNP Paribas and Hello
@@ -193,6 +210,29 @@ title as a length, form ids and field names and types, a few element ids. Names 
 
 Compose: profile `bnp` (or `all-connectors`), service `bnp-auth` on the `sidecar-camoufox` base; Helm:
 `bnp-auth` in `charts/picsou/values.yaml` (`BNP_AUTH_URL`).
+
+### Picsou Desktop (native WebView)
+
+On Picsou Desktop (`PICSOU_DESKTOP=true`), `picsou-desktop` hosts an embedded loopback WebView bridge
+(`desktop/src-tauri/src/webview_bank/`, bound strictly to `127.0.0.1` and authenticated with
+`X-Picsou-Sidecar-Key`) wired as `BNP_AUTH_URL`. Instead of driving Camoufox or showing a keypad in
+Picsou:
+
+1. `GET /api/bnp/status` advertises `webviewLoginSupported: true`.
+2. Clicking **Sign in to BNP Paribas / Hello bank!** calls `POST /api/bnp/webview/start`, which opens
+   an incognito native OS `WebviewWindow` (`WKWebView` on macOS, `WebView2` on Windows, `WebKitGTK` on
+   Linux) directly on the bank's official login URL (`mabanque.bnpparibas/auth/login` or
+   `www.hellobank.fr/auth/login?requiredDAC=3`).
+3. The member signs in directly on the bank's portal (customer number, keypad, Clé Digitale / SMS);
+   Picsou never intercepts or reads credentials.
+4. Once `InfosClient` confirms the session is active on a valid bank host, read-only JSON endpoints
+   (`rib-wspl`, `getlstcpt`, `releveOp`, `pe-war`) are fetched inside that authenticated WebView,
+   normalized in Rust (`bnp_parsers.rs` with `Decimal`), cached briefly in memory, cookies are captured
+   into the encrypted `sessionState`, and the login window closes automatically.
+5. `GET /api/bnp/webview/status/{processId}` persists the encrypted session and queues the standard
+   BNP sync (`POST /accounts`), while `POST /api/bnp/webview/cancel/{processId}` (or closing the window)
+   cancels cleanly. Subsequent refreshes reuse stored cookies over HTTP and return `401 SESSION_EXPIRED`
+   once the bank's ~15-24 min idle window expires, prompting a one-click reconnect.
 
 ## Verification boundary
 

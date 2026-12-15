@@ -65,7 +65,7 @@ describe('translation keys used in the source', () => {
 const EVERY_ACCOUNT_TYPE: Record<AccountType, true> = {
   LEP: true, LIVRET_A: true, LDDS: true, LIVRET_JEUNE: true, PEL: true, CEL: true, PEA: true, COMPTE_TITRES: true,
   CRYPTO: true, CHECKING: true, SAVINGS: true, REAL_ESTATE: true, SCPI: true, LOAN: true, CREDIT_CARD: true,
-  PEER_LOAN: true, EMPLOYEE_SAVINGS: true, ASSURANCE_VIE: true, PER: true, PRECIOUS_METALS: true, BROKERAGE: true, OTHER: true,
+  PEER_LOAN: true, CROWDFUNDING: true, EMPLOYEE_SAVINGS: true, ASSURANCE_VIE: true, PER: true, PRECIOUS_METALS: true, BROKERAGE: true, OTHER: true,
 }
 const EVERY_PEER_LOAN_KIND: Record<PeerLoanRepaymentKind, true> = { PRINCIPAL: true, INTEREST: true, WRITE_OFF: true }
 

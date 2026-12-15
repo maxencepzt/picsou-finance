@@ -14,6 +14,7 @@ import { MfaDisableDialog } from './MfaDisableDialog'
 import { RecoveryCodesDialog } from './RecoveryCodesDialog'
 import { SessionsList } from './SessionsList'
 import { ExportDataDialog } from './ExportDataDialog'
+import { ArchiveExportRow } from './ArchiveExportCard'
 import type { ReauthAction } from './ReauthPanel'
 import { LinkIdentityDialog, SignInMethodsCard } from './SignInMethodsCard'
 import { RemovePasswordDialog } from './RemovePasswordDialog'
@@ -164,6 +165,7 @@ export function SecuritySection() {
             {t('settings.exportAction')}
           </Button>
         </SettingRow>
+        <ArchiveExportRow />
       </SettingsCard>
 
       <MfaEnrollDialog open={enrollOpen} onOpenChange={setEnrollOpen} />

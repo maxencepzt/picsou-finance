@@ -40,7 +40,7 @@ function AboutSection() {
 /** /settings: one section at a time, chosen by `?section=` (appearance when absent). */
 export function SettingsPage() {
   const [params] = useSearchParams()
-  const section = resolveSettingsSection(params.get('section'))
+  const section = resolveSettingsSection(params)
 
   return (
     <SettingsShell active={section}>

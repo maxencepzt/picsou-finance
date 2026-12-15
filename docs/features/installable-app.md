@@ -26,7 +26,8 @@ Installing: Chrome or Edge on Android and desktop offer *Install app* in the men
 - `frontend/public/manifest.json` — the web app manifest
 - `frontend/public/icons/` — app icons
 - `frontend/index.html` — manifest link and iOS tags
-- `backend/src/main/java/com/picsou/config/SpaPaths.java` — `.json` counts as a static file
+- Backend SPA fallback (`backend-rs/src/http/spa.rs`): the manifest must be served as a static file,
+  not as `index.html`; its `STATIC_EXTENSIONS` list has `webmanifest` but not `json`
 
 ## Technical choices
 

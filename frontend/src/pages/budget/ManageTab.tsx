@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Archive, ArchiveRestore, ArrowRight, ListFilter, Pencil, Plus, Trash2 } from 'lucide-react'
+import { useLocation, useNavigate } from 'react-router'
+import { Archive, ArchiveRestore, ArrowRight, ListFilter, Pencil, Plus, Settings, Trash2 } from 'lucide-react'
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -30,9 +31,12 @@ import {
   useUnarchiveCategory,
   useUpdateBudgetSettings,
   useUpdateCategory,
+  useUpdateRule,
 } from '@/features/budget/hooks'
+import { useAuthStore } from '@/stores/auth-store'
+import { buildBackState } from '@/lib/back-navigation'
 import { cn, formatDate, formatPercent, getLocale } from '@/lib/utils'
-import type { AiCategorizationMode, Category, CategoryKind, RuleMatchType } from '@/types/api'
+import type { AiCategorizationMode, CategorizationRule, Category, CategoryKind, RuleMatchType } from '@/types/api'
 import { ColorDot } from './budget-utils'
 import { KIND_META } from './budget-meta'
 
@@ -78,7 +82,6 @@ function CycleSettingsCard() {
               onClick={() => day !== '' && update.mutate({
                 cycleStartDay: Number(day),
                 logoFetchEnabled: data.logoFetchEnabled,
-                aiCategorizationEnabled: data.aiCategorizationEnabled,
                 aiMode: data.aiMode,
                 aiConfidenceThreshold: data.aiConfidenceThreshold,
               })}>
@@ -129,8 +132,7 @@ function LogoSettingsCard() {
                 update.mutate({
                   cycleStartDay: data.cycleStartDay,
                   logoFetchEnabled: checked,
-                  aiCategorizationEnabled: data.aiCategorizationEnabled,
-                  aiMode: data.aiMode,
+                    aiMode: data.aiMode,
                   aiConfidenceThreshold: data.aiConfidenceThreshold,
                 })
               }
@@ -146,6 +148,9 @@ function LogoSettingsCard() {
 
 function AiCategorizationCard() {
   const { t } = useTranslation()
+  const navigate = useNavigate()
+  const location = useLocation()
+  const isAdmin = useAuthStore((s) => s.user?.role === 'ADMIN')
   const { data, isLoading, isError, refetch } = useBudgetSettings()
   const update = useUpdateBudgetSettings()
 
@@ -161,7 +166,6 @@ function AiCategorizationCard() {
   // Each control sends the whole settings object (the backend replaces it wholesale), so fold the
   // single changed field over the current values.
   function save(patch: {
-    aiCategorizationEnabled?: boolean
     aiMode?: AiCategorizationMode
     aiConfidenceThreshold?: number
   }) {
@@ -169,7 +173,6 @@ function AiCategorizationCard() {
     update.mutate({
       cycleStartDay: data.cycleStartDay,
       logoFetchEnabled: data.logoFetchEnabled,
-      aiCategorizationEnabled: data.aiCategorizationEnabled,
       aiMode: data.aiMode,
       aiConfidenceThreshold: data.aiConfidenceThreshold,
       ...patch,
@@ -189,19 +192,31 @@ function AiCategorizationCard() {
         )}
         {data && (
           <>
-            <div className="flex items-center justify-between gap-4">
-              <Label htmlFor="ai-enabled" className="font-normal text-muted-foreground">
-                {t('budget.settings.aiEnableLabel')}
-              </Label>
-              <Switch
-                id="ai-enabled"
-                checked={data.aiCategorizationEnabled}
-                disabled={update.isPending}
-                onCheckedChange={(checked) => save({ aiCategorizationEnabled: checked })}
-              />
+            {/* No on/off switch: the provider an administrator configures is what makes AI
+                categorization available, and it only runs from the To categorize tab. */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="min-w-0 flex-1 basis-48 text-sm text-muted-foreground">
+                {data.aiAvailable
+                  ? t('budget.settings.aiAvailableHint')
+                  : isAdmin
+                    ? t('budget.settings.aiMissingAdmin')
+                    : t('budget.settings.aiMissingMember')}
+              </p>
+              {isAdmin && (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  className="shrink-0"
+                  onClick={() => navigate('/admin#ai', { state: buildBackState(location) })}
+                >
+                  <Settings className="size-4" aria-hidden="true" />
+                  {data.aiAvailable ? t('budget.categorize.aiSettings') : t('budget.categorize.configureAi')}
+                </Button>
+              )}
             </div>
 
-            {data.aiCategorizationEnabled && (
+            {data.aiAvailable && (
               <>
                 <div className="space-y-2">
                   <Label htmlFor="ai-mode">{t('budget.settings.aiModeLabel')}</Label>
@@ -439,31 +454,38 @@ function CategoriesCard() {
 
 // ─── Rules ───────────────────────────────────────────────────────────────────
 
-function RuleForm({ open, onOpenChange }: {
+function RuleForm({ open, onOpenChange, editing }: {
   open: boolean
   onOpenChange: (open: boolean) => void
+  editing: CategorizationRule | null
 }) {
   const { t } = useTranslation()
   const { data: categories } = useCategories()
   const createRule = useCreateRule()
+  const updateRule = useUpdateRule()
 
-  const [matchType, setMatchType] = useState<RuleMatchType>('COUNTERPARTY')
-  const [pattern, setPattern] = useState('')
-  const [categoryId, setCategoryId] = useState<number | ''>('')
+  const [matchType, setMatchType] = useState<RuleMatchType>(editing?.matchType ?? 'COUNTERPARTY')
+  const [pattern, setPattern] = useState(editing?.pattern ?? '')
+  const [categoryId, setCategoryId] = useState<number | ''>(editing?.categoryId ?? '')
+  const pending = createRule.isPending || updateRule.isPending
+  // The multi-word types come from the review picker: listed only to edit a rule that has one.
+  const matchTypes = editing && !MATCH_TYPES.includes(editing.matchType)
+    ? [...MATCH_TYPES, editing.matchType]
+    : MATCH_TYPES
 
   function submit() {
     if (pattern.trim() === '' || categoryId === '') return
-    createRule.mutate(
-      { matchType, pattern: pattern.trim(), categoryId: Number(categoryId) },
-      { onSuccess: () => onOpenChange(false) },
-    )
+    const payload = { matchType, pattern: pattern.trim(), categoryId: Number(categoryId) }
+    const onDone = { onSuccess: () => onOpenChange(false) }
+    if (editing) updateRule.mutate({ id: editing.id, data: payload }, onDone)
+    else createRule.mutate(payload, onDone)
   }
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{t('budget.rule.add')}</DialogTitle>
+          <DialogTitle>{editing ? t('budget.rule.edit') : t('budget.rule.add')}</DialogTitle>
           <DialogDescription>{t('budget.rule.formHint')}</DialogDescription>
         </DialogHeader>
         <div className="space-y-4">
@@ -471,7 +493,7 @@ function RuleForm({ open, onOpenChange }: {
             <Label htmlFor="rule-match">{t('budget.rule.matchType')}</Label>
             <NativeSelect id="rule-match" value={matchType}
               onChange={(e) => setMatchType(e.target.value as RuleMatchType)}>
-              {MATCH_TYPES.map((m) => (
+              {matchTypes.map((m) => (
                 <option key={m} value={m}>{t(`budget.rule.match.${m.toLowerCase()}`)}</option>
               ))}
             </NativeSelect>
@@ -486,19 +508,19 @@ function RuleForm({ open, onOpenChange }: {
             <NativeSelect id="rule-cat" value={categoryId}
               onChange={(e) => setCategoryId(e.target.value === '' ? '' : Number(e.target.value))}>
               <option value="">{t('budget.categorize.selectCategory')}</option>
-              {(categories ?? []).filter((c) => !c.archived).map((c) => (
+              {(categories ?? []).filter((c) => !c.archived || c.id === editing?.categoryId).map((c) => (
                 <option key={c.id} value={c.id}>{c.name}</option>
               ))}
             </NativeSelect>
           </div>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={createRule.isPending}>
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={pending}>
             {t('common.cancel')}
           </Button>
           <Button onClick={submit}
-            disabled={createRule.isPending || pattern.trim() === '' || categoryId === ''}>
-            {createRule.isPending ? t('common.loading') : t('common.save')}
+            disabled={pending || pattern.trim() === '' || categoryId === ''}>
+            {pending ? t('common.loading') : t('common.save')}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -511,16 +533,31 @@ function RulesCard() {
   const { data: rules, isLoading, isError, refetch } = useRules()
   const { data: categories } = useCategories()
   const deleteRule = useDeleteRule()
+  const { hash } = useLocation()
   const [formOpen, setFormOpen] = useState(false)
+  const [editing, setEditing] = useState<CategorizationRule | null>(null)
+  const [formKey, setFormKey] = useState(0)
+  const cardRef = useRef<HTMLDivElement>(null)
   const colorOf = (id: number) => categories?.find((c) => c.id === id)?.color
 
+  // "Manage rules" in the To categorize tab links here.
+  useEffect(() => {
+    if (hash === '#rules') cardRef.current?.scrollIntoView({ block: 'start' })
+  }, [hash])
+
+  function open(rule: CategorizationRule | null) {
+    setEditing(rule)
+    setFormKey((k) => k + 1)
+    setFormOpen(true)
+  }
+
   return (
-    <Card>
+    <Card id="rules" ref={cardRef} className="scroll-mt-4">
       <CardHeader>
         <CardTitle>{t('budget.rule.title')}</CardTitle>
         <CardDescription>{t('budget.rule.hint')}</CardDescription>
         <CardAction>
-          <Button size="xs" className="max-sm:w-9 max-sm:px-0" onClick={() => setFormOpen(true)} aria-label={t('budget.rule.add')}>
+          <Button size="xs" className="max-sm:w-9 max-sm:px-0" onClick={() => open(null)} aria-label={t('budget.rule.add')}>
             <Plus className="size-4" aria-hidden="true" />
             <span className="max-sm:sr-only">{t('budget.rule.add')}</span>
           </Button>
@@ -550,6 +587,11 @@ function RulesCard() {
                     {r.source === 'AUTO' && ` · ${t('budget.rule.learned')}`}
                   </span>
                 </div>
+                <Button size="icon" variant="ghost" className="shrink-0 text-muted-foreground hover:text-foreground"
+                  aria-label={t('budget.a11y.edit', { name: r.pattern })}
+                  onClick={() => open(r)}>
+                  <Pencil className="size-4" />
+                </Button>
                 <Button size="icon" variant="ghost" className="shrink-0 text-muted-foreground hover:text-destructive"
                   aria-label={t('budget.a11y.delete', { name: r.pattern })}
                   disabled={deleteRule.isPending} onClick={() => deleteRule.mutate(r.id)}>
@@ -560,7 +602,7 @@ function RulesCard() {
           </ul>
         )}
       </CardContent>
-      <RuleForm open={formOpen} onOpenChange={setFormOpen} />
+      <RuleForm key={formKey} open={formOpen} onOpenChange={setFormOpen} editing={editing} />
     </Card>
   )
 }

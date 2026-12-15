@@ -1,3 +1,4 @@
+import { useEffect, useMemo } from 'react'
 import { NavLink, useLocation, useNavigate } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useQueryClient } from '@tanstack/react-query'
@@ -22,6 +23,7 @@ import { useLogout } from '@/features/auth/hooks'
 import { useProfileStore } from '@/stores/profile-store'
 import { cn } from '@/lib/utils'
 import picsouLogo from '@/assets/horizontal-white-picsou.svg'
+import { prefetchRoute } from '@/app/route-prefetch'
 import { NAV_ITEMS, CLASSIC_SETTINGS_NAV_ITEM, SYNC_NAV_ITEM, isNavActive } from './sidebar-nav-items'
 
 function AccountMenuFooterItems({
@@ -40,7 +42,12 @@ function AccountMenuFooterItems({
   const syncActive = location.pathname.startsWith('/sync')
   return (
     <>
-      <DropdownMenuItem asChild className={cn(syncActive && 'bg-muted text-foreground')}>
+      <DropdownMenuItem
+        asChild
+        className={cn(syncActive && 'bg-muted text-foreground')}
+        onMouseEnter={() => prefetchRoute('/sync')}
+        onFocus={() => prefetchRoute('/sync')}
+      >
         <NavLink to="/sync">
           <RefreshCw className="size-4" aria-hidden="true" />
           <span>{t('nav.sync')}</span>
@@ -48,7 +55,11 @@ function AccountMenuFooterItems({
       </DropdownMenuItem>
 
       {isAdmin && (
-        <DropdownMenuItem onClick={onAdminClick}>
+        <DropdownMenuItem
+          onClick={onAdminClick}
+          onMouseEnter={() => prefetchRoute('/admin')}
+          onFocus={() => prefetchRoute('/admin')}
+        >
           <Shield className="size-4" aria-hidden="true" />
           <span>{t('nav.admin')}</span>
         </DropdownMenuItem>
@@ -71,6 +82,8 @@ function NavItem({ to, icon: Icon, label }: { to: string; icon: LucideIcon; labe
       to={to}
       end={to === '/'}
       aria-current={active ? 'page' : undefined}
+      onMouseEnter={() => prefetchRoute(to)}
+      onFocus={() => prefetchRoute(to)}
       className={cn(
         'flex h-10 items-center gap-3 rounded-md px-3 text-sm font-medium transition-[background-color,color]',
         active ? 'bg-primary/12 text-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground',
@@ -93,8 +106,11 @@ export function AppSidebar() {
   const setActiveMember = useProfileStore((s) => s.setActiveMember)
   const canSwitchProfile = !demoMode && user?.role === 'ADMIN'
   const isAdmin = user?.role === 'ADMIN'
-  const { data: familyMembers = [] } = useFamilyMembers({ enabled: canSwitchProfile })
-  const switchableMembers = selectSwitchableMembers(familyMembers)
+  const { data: familyMembers, isSuccess: familyMembersLoaded } = useFamilyMembers({ enabled: canSwitchProfile })
+  const switchableMembers = useMemo(
+    () => selectSwitchableMembers(familyMembers ?? []),
+    [familyMembers],
+  )
   const activeMember = switchableMembers.find((member) => member.id === activeMemberId)
   const displayName = demoMode ? 'Demo' : user?.displayName ?? ''
   const activeDisplayName = activeMember?.displayName ?? (activeMemberId ? t('nav.unknownProfile') : displayName)
@@ -108,6 +124,14 @@ export function AppSidebar() {
   const isClassic = sidebarStyle === 'classic'
   const navItems = isClassic ? [...NAV_ITEMS, CLASSIC_SETTINGS_NAV_ITEM] : NAV_ITEMS
   const triggerLabel = isClassic && canSwitchProfile ? t('nav.switchProfile') : t('nav.account')
+
+  useEffect(() => {
+    if (!canSwitchProfile || !familyMembersLoaded || activeMemberId == null) return
+    if (!switchableMembers.some((member) => member.id === activeMemberId)) {
+      setActiveMember(null)
+      void queryClient.invalidateQueries()
+    }
+  }, [canSwitchProfile, familyMembersLoaded, activeMemberId, switchableMembers, setActiveMember, queryClient])
 
   function handleProfileValueChange(value: string) {
     const nextMemberId = value === 'own' ? null : Number(value.replace('member-', ''))
@@ -150,7 +174,7 @@ export function AppSidebar() {
             </div>
           </DropdownMenuLabel>
         )}
-        {canSwitchProfile && switchableMembers.length > 0 && (
+        {canSwitchProfile && (switchableMembers.length > 0 || activeMemberId != null) && (
           <>
             {isClassic && <DropdownMenuSeparator />}
             <DropdownMenuRadioGroup value={activeProfileValue} onValueChange={handleProfileValueChange}>
@@ -179,7 +203,7 @@ export function AppSidebar() {
             </DropdownMenuRadioGroup>
           </>
         )}
-        {(isClassic || (canSwitchProfile && switchableMembers.length > 0)) && <DropdownMenuSeparator />}
+        {(isClassic || (canSwitchProfile && (switchableMembers.length > 0 || activeMemberId != null))) && <DropdownMenuSeparator />}
         <AccountMenuFooterItems
           isAdmin={isAdmin}
           onAdminClick={() => navigate('/admin')}
@@ -191,9 +215,11 @@ export function AppSidebar() {
   )
 
   return (
+    // In a window shorter than its items, the sidebar scrolls on its own rather than
+    // spilling out and scrolling the document.
     <nav
       aria-label={t('nav.main')}
-      className="hidden h-screen w-58 shrink-0 flex-col border-r border-sidebar-border bg-sidebar px-3 py-5 md:flex"
+      className="hidden h-screen w-58 shrink-0 flex-col overflow-y-auto border-r border-sidebar-border bg-sidebar px-3 py-5 md:flex"
     >
       <img src={picsouLogo} alt="Picsou" className="mb-6 ml-3 h-7 w-auto self-start opacity-90 brightness-0 dark:invert" />
 

@@ -1,5 +1,6 @@
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Check, Sparkles, Trash2, TrendingUp, X } from 'lucide-react'
+import { Check, Pencil, Sparkles, Trash2, TrendingUp, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { MerchantAvatar } from '@/components/shared/MerchantAvatar'
@@ -13,12 +14,13 @@ import { useMoney } from '@/hooks/use-money'
 import type { RecurringSeries } from '@/types/api'
 import { CADENCE_LABEL_KEY, RUNTIME_STATUS_META, STATUS_LABEL_KEY, STATUS_TONE } from './budget-meta'
 import { StatusDot } from './budget-utils'
+import { RecurringForm } from './RecurringForm'
 
 /**
  * One detected/declared recurring series. Beyond the v1 row (avatar, label, cadence, status, amount)
  * it surfaces the v2 signals so the user can see *why* the detector decided what it did: a runtime
  * urgency chip (late / due soon), a "variable amount" tag, a silent-auto-confirm note with the
- * confidence, and a price-change line. The confirm / ignore / delete actions are unchanged.
+ * confidence, and a price-change line. The row offers confirm / ignore / edit / delete.
  */
 export function SubscriptionCard({ series }: { series: RecurringSeries }) {
   const money = useMoney()
@@ -26,6 +28,7 @@ export function SubscriptionCard({ series }: { series: RecurringSeries }) {
   const confirm = useConfirmRecurring()
   const ignore = useIgnoreRecurring()
   const remove = useDeleteRecurring()
+  const [editOpen, setEditOpen] = useState(false)
   const busy = confirm.isPending || ignore.isPending || remove.isPending
 
   const runtime = series.runtimeStatus !== 'SCHEDULED' ? RUNTIME_STATUS_META[series.runtimeStatus] : null
@@ -86,7 +89,7 @@ export function SubscriptionCard({ series }: { series: RecurringSeries }) {
       />
 
       {/* Fixed width so the amounts of every row line up whatever actions a status offers. */}
-      <div className="ml-auto flex w-30 shrink-0 items-center justify-end">
+      <div className="ml-auto flex w-40 shrink-0 items-center justify-end">
         {series.status !== 'CONFIRMED' && (
           <Button size="icon" variant="ghost" disabled={busy}
             aria-label={t('budget.a11y.confirm', { name: series.label })}
@@ -102,12 +105,21 @@ export function SubscriptionCard({ series }: { series: RecurringSeries }) {
           </Button>
         )}
         <Button size="icon" variant="ghost" disabled={busy}
+          className="text-muted-foreground hover:text-foreground"
+          aria-label={t('budget.a11y.edit', { name: series.label })}
+          onClick={() => setEditOpen(true)}>
+          <Pencil className="size-4" />
+        </Button>
+        <Button size="icon" variant="ghost" disabled={busy}
           className="text-muted-foreground hover:text-destructive"
           aria-label={t('budget.a11y.delete', { name: series.label })}
           onClick={() => remove.mutate(series.id)}>
           <Trash2 className="size-4" />
         </Button>
       </div>
+
+      {/* Mounted only while open, so the form reads the series as it is now each time. */}
+      {editOpen && <RecurringForm open editing={series} onOpenChange={setEditOpen} />}
     </li>
   )
 }

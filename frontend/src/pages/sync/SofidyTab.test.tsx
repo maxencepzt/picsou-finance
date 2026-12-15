@@ -1,4 +1,4 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -84,6 +84,24 @@ describe('SofidyTab', () => {
     expect(await screen.findByLabelText('sync.sofidy.otpCode')).toBeInTheDocument()
     // The code comes by e-mail, so there is no app to open and no app prompt.
     expect(screen.queryByText('sync.sofidy.appValidationPrompt')).not.toBeInTheDocument()
+  })
+
+  it('keeps leading zeroes and requires six digits for both the associate and email codes', async () => {
+    apiPost.mockResolvedValueOnce({ data: PENDING })
+    renderTab()
+    const login = await screen.findByLabelText('sync.sofidy.login')
+    expect(login).toHaveAttribute('inputmode', 'numeric')
+    fireEvent.change(login, { target: { value: '00x12' } })
+    expect(login).toHaveValue('0012')
+    expect(login).toBeInvalid()
+    await signIn()
+    const otp = await screen.findByLabelText('sync.sofidy.otpCode')
+    expect(otp).toHaveAttribute('autocomplete', 'one-time-code')
+    fireEvent.change(otp, { target: { value: '00123' } })
+    expect(screen.getByText('sync.sofidy.validate')).toBeDisabled()
+    fireEvent.change(otp, { target: { value: '001234' } })
+    expect(screen.getByText('sync.sofidy.validate')).toBeEnabled()
+    expect(apiPost).toHaveBeenCalledTimes(1)
   })
 
   it('opens the session once the code is validated', async () => {

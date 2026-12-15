@@ -1,4 +1,4 @@
-import { Fragment, useState, useMemo } from 'react'
+import { Fragment, Suspense, useState, useMemo } from 'react'
 import { useNavigate, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { useAccounts, useAccountTree, useAccountDeletionImpact, useDeleteAccount, useSetDisplayOrder, useSetListCollapsed } from '@/features/accounts/hooks'
@@ -7,13 +7,15 @@ import { useHistory } from '@/features/history/hooks'
 import { useSavingsSuggestions } from '@/features/savings/hooks'
 import { usePeerLoansOverview } from '@/features/peer-loans/hooks'
 import { PeerLoansOverviewCard } from '@/components/peer-loan/PeerLoansOverviewCard'
-import { AddAccountModal } from '@/components/shared/AddAccountModal'
 import { AddPropertyModal } from '@/components/property/AddPropertyModal'
+import { lazyWithRetry } from '@/lib/chunk-reload'
 import { ExportAccountsModal } from '@/components/shared/ExportAccountsModal'
 import { AddScpiModal } from '@/components/scpi/AddScpiModal'
 import { AccountsStackedChart } from '@/components/shared/AccountsStackedChart'
 import { Breakdown } from '@/components/shared/Breakdown'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
+import { NetWorthChart } from '@/components/shared/NetWorthChart'
+import { type TimeRange } from '@/components/shared/TimeRangeSelector'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { Delta } from '@/components/shared/Delta'
 import { EmptyState } from '@/components/shared/EmptyState'
@@ -50,7 +52,7 @@ const ASSET_FILTER_MAP: Record<AssetFilter, AccountType[] | null> = {
   REAL_ESTATE: ['REAL_ESTATE', 'SCPI'],
   RECEIVABLES: ['PEER_LOAN'],
   DEBTS: LIABILITY_ACCOUNT_TYPES,
-  OTHER: ['OTHER'],
+  OTHER: ['OTHER', 'CROWDFUNDING'],
 }
 
 const TYPE_GROUP_META: Record<string, { key: string; labelKey: string; color: string }> = {
@@ -74,6 +76,7 @@ const TYPE_TO_GROUP: Record<AccountType, string> = {
   BROKERAGE: 'STOCKS',
   PRECIOUS_METALS: 'METALS',
   OTHER: 'OTHER',
+  CROWDFUNDING: 'OTHER',
   LEP: 'SAVINGS',
   LIVRET_A: 'SAVINGS',
   LDDS: 'SAVINGS',
@@ -90,6 +93,14 @@ const TYPE_TO_GROUP: Record<AccountType, string> = {
   CREDIT_CARD: 'DEBTS',
 }
 
+// Cash balances only move when a sync records a snapshot, so a 24H view would be a flat line
+// drawn from the live balance: the cash chart offers every range but that one.
+const CASH_BALANCE_RANGES: TimeRange[] = ['7D', '1M', '3M', 'YTD', '1Y', 'ALL']
+
+
+const AddAccountModal = lazyWithRetry(() =>
+  import('@/components/shared/AddAccountModal').then((m) => ({ default: m.AddAccountModal })),
+)
 
 // ─── Main page ────────────────────────────────────────────────────────────────
 
@@ -102,10 +113,12 @@ export function AccountsPage() {
   // {} -- which here would download a corrupt workbook instead of failing visibly.
   const demoMode = useAppStore(state => state.demoMode)
   const deleteAccount = useDeleteAccount()
+  const referenceCurrency = useAppStore(state => state.referenceCurrency)
   const { data: savingsSuggestions } = useSavingsSuggestions()
   const hasSavingsSuggestions = Array.isArray(savingsSuggestions) && savingsSuggestions.length > 0
 
   const [showCreateModal, setShowCreateModal] = useState(false)
+  const [createModalMounted, setCreateModalMounted] = useState(false)
   const [createType, setCreateType] = useState<AccountType | undefined>()
   const [showPropertyModal, setShowPropertyModal] = useState(false)
   const [showExportModal, setShowExportModal] = useState(false)
@@ -175,9 +188,9 @@ export function AccountsPage() {
   // costs a full OAuth re-authorisation to get back -- so the dialog names it first.
   const { data: deletionImpact } = useAccountDeletionImpact(deleteId)
 
-  // All non-pocket IDs for history query (split mode for per-account breakdown)
+  // All non-pocket IDs for history query (split mode for per-account breakdown; full history so ALL reaches past 12 months)
   const allAccountIds = useMemo(() => nonPocketAccounts.map((a) => a.id), [nonPocketAccounts])
-  const { data: historyData, isLoading: isHistoryLoading } = useHistory(allAccountIds, 12, true)
+  const { data: historyData, isLoading: isHistoryLoading } = useHistory(allAccountIds, 1200, true)
 
   // Non-pocket accounts filtered by type
   const filteredNonPockets = useMemo(() => {
@@ -299,6 +312,19 @@ export function AccountsPage() {
     a => HOLDING_ACCOUNT_TYPES.includes(a.type) || hasMeasurableGain(a)
   )
 
+  // Cash-only filters (CHECKING, SAVINGS) have PnL = 0 by construction, so show the summed
+  // balance history of their accounts over the selected period instead of hiding the chart.
+  const isCashFilter = filter === 'CHECKING' || filter === 'SAVINGS'
+  const showBalanceChart = !hasPnl && isCashFilter && filteredNonPockets.length > 0
+  const [balanceRange, setBalanceRange] = useState<TimeRange>('1Y')
+  const cashAccountIds = useMemo(
+    () => (showBalanceChart ? filteredNonPockets.map((a) => a.id) : []),
+    [showBalanceChart, filteredNonPockets],
+  )
+  // The full history is fetched once and NetWorthChart crops it to the selected range, so
+  // switching ranges never refetches nor unmounts the selector.
+  const { data: cashHistoryData, isLoading: isCashHistoryLoading } = useHistory(cashAccountIds, 1200)
+
   // Summary card values (pockets excluded — their balance is already in the wallet)
   const totalBalance = filteredNonPockets.reduce(
     (sum, a) => (a.type === 'LOAN' ? sum - a.currentBalanceEur : sum + a.currentBalanceEur),
@@ -350,7 +376,7 @@ export function AccountsPage() {
       name: t(meta.labelKey),
       type: 'OTHER' as AccountType,
       provider: null,
-      currency: 'EUR',
+      currency: referenceCurrency,
       currentBalance: 0,
       currentBalanceEur: 0,
       lastSyncedAt: null,
@@ -364,7 +390,7 @@ export function AccountsPage() {
       listPosition: null,
       listCollapsed: false,
     }))
-  }, [accounts, nonPocketAccounts, filter, t])
+  }, [accounts, nonPocketAccounts, filter, referenceCurrency, t])
 
   // Chart PnL data from split history (non-pocket accounts only)
   const chartPnlData = useMemo(() => {
@@ -435,6 +461,7 @@ export function AccountsPage() {
       return
     }
     setCreateType(type)
+    setCreateModalMounted(true)
     setShowCreateModal(true)
   }
 
@@ -459,7 +486,7 @@ export function AccountsPage() {
       <PageHeader
         title={t('accounts.title')}
         actions={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {!demoMode && (
               <Button
                 onClick={() => setShowExportModal(true)}
@@ -754,6 +781,29 @@ export function AccountsPage() {
                 </CardContent>
               </Card>
             )}
+
+            {/* Cash-only filters have no PnL: show their summed balance history instead. */}
+            {showBalanceChart && (
+              <Card>
+                <CardHeader>
+                  <CardTitle>{t('accounts.balanceHistory')}</CardTitle>
+                </CardHeader>
+                <CardContent>
+                  {isCashHistoryLoading ? (
+                    <Skeleton className="h-[250px] w-full rounded-xl" />
+                  ) : (
+                    <NetWorthChart
+                      data={cashHistoryData ?? []}
+                      range={balanceRange}
+                      ranges={CASH_BALANCE_RANGES}
+                      onRangeChange={setBalanceRange}
+                      showInvested={false}
+                      totalLabel={t('accounts.balance')}
+                    />
+                  )}
+                </CardContent>
+              </Card>
+            )}
           </div>
         </div>
       )}
@@ -772,16 +822,20 @@ export function AccountsPage() {
       )}
 
 
-      <AddAccountModal
-        open={showCreateModal}
-        onOpenChange={setShowCreateModal}
-        defaultType={createType}
-        onCreated={(created) => {
-          if (created.type === 'PEER_LOAN') {
-            navigate(`/accounts/${created.id}`)
-          }
-        }}
-      />
+      {createModalMounted && (
+        <Suspense fallback={null}>
+          <AddAccountModal
+            open={showCreateModal}
+            onOpenChange={setShowCreateModal}
+            defaultType={createType}
+            onCreated={(created) => {
+              if (created.type === 'PEER_LOAN') {
+                navigate(`/accounts/${created.id}`)
+              }
+            }}
+          />
+        </Suspense>
+      )}
 
       <AccountPanel
         account={panelAccount}

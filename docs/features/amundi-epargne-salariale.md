@@ -56,17 +56,19 @@ listPositionsSalarieDispositifsDto[]          one entry per plan (dispositif)
   `/complete`, `/positions`, `/health`
 - `services/amundi-auth/positions_parser.py` — payload normalisation, kept free
   of FastAPI and Playwright so the rules that silently break are unit-testable
-- `backend/.../port/SidecarInitiate.java`, `SidecarErrorCode.java` (stable failure codes) and
-  `adapter/sidecar/SidecarBank.AMUNDI` (the codes Amundi declares)
-- `backend/.../adapter/AmundiAdapter.java` — nests `PlanData` and `Position`; WebClient onto the sidecar, maps
-  its `detail` onto `SidecarErrorCode` through `SidecarClient`, wraps everything in `SyncException`
-- `backend/.../service/AmundiSyncService.java` — job state machine, validation,
-  reconciliation, atomic persistence
-- `backend/.../controller/AmundiController.java` — `/api/amundi/*`
-- `backend/.../model/SidecarSession.java`, `SidecarSyncStatus.java` (shared, see the [ADR](../decisions/2026-11-02-one-sidecar-session-table.md))
-- `backend/.../config/SyncExecutorConfig.java` (single-thread executor),
-  `SidecarSyncRecovery.java` (fails interrupted jobs at boot for every sidecar bank except CORUM and Sofidy)
-- `backend/src/main/resources/db/migration/V69__account_type_employee_savings.sql`,
+- `backend-rs/src/connectors/amundi/mod.rs` owns the login, routes, validation
+  rules and retry policy. The repeatable positions read uses the shared retry
+  budget. The bank still controls the second factor and session lifetime.
+- `backend-rs/src/connectors/sidecar/savings.rs` implements the shared
+  `SavingsImport` strategy used by the [connector starter](bank-sync.md#starting-an-employee-savings-connector).
+  It reads plans, validates them through `PlanRules` and writes each account and
+  its holdings in the same transaction as the import result.
+- `backend-rs/src/connectors/sidecar/session.rs` stores the encrypted session
+  and tracks successful imports separately from failed attempts
+  ([session table decision](../decisions/2026-11-02-one-sidecar-session-table.md)).
+- `backend-rs/src/connectors/sidecar/jobs.rs` (single-thread executor),
+  `backend-rs/src/jobs/startup.rs` (fails interrupted jobs at boot for every sidecar bank except CORUM and Sofidy)
+- `backend-rs/migrations/V69__account_type_employee_savings.sql`,
   `V70__amundi_session.sql`
 - `frontend/src/components/sync/AmundiPanel.tsx` (serves both the Sync tab and
   the Add-account modal), `frontend/src/pages/sync/AmundiTab.tsx`

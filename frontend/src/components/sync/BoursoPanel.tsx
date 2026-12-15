@@ -10,6 +10,7 @@ import {
   PanelForm,
   PanelIntro,
   PanelLoading,
+  PanelSection,
   PanelStatus,
   PanelWaiting,
 } from "@/components/sync/ProviderPanel"
@@ -22,7 +23,7 @@ import {
   useProviderSync,
 } from "@/features/sync/hooks"
 import { extractErrorMessage, getErrorCode, getErrorStatus } from "@/lib/errors"
-import { formatTimeAgo } from "@/lib/utils"
+import { formatDate, formatTimeAgo } from "@/lib/utils"
 import type { BoursoErrorCode } from "@/types/api"
 
 /**
@@ -120,6 +121,10 @@ export function BoursoPanel({ onConnected }: BoursoPanelProps = {}) {
 
   const connected = status.data?.isActive === true
   const syncStatus = status.data?.syncStatus ?? "IDLE"
+  // What the last sync left out, shown while the session is active and that sync succeeded.
+  const skipped = connected && syncStatus === "SUCCESS" ? (status.data?.skipped ?? []) : []
+  const skippedPers = skipped.filter((entry) => entry.kind === "PER_UNREADABLE")
+  const thirdPartyCount = skipped.length - skippedPers.length
   const isSyncing = syncStatus === "QUEUED" || syncStatus === "RUNNING"
   const requestingSync = sync.isPending || isSyncing
   const backgroundError =
@@ -190,6 +195,11 @@ export function BoursoPanel({ onConnected }: BoursoPanelProps = {}) {
             <p className="flex items-center gap-1.5 text-gain">
               <CheckCircle2 className="size-4 shrink-0" aria-hidden />
               {t("sync.bourso.syncSuccess")}
+              {skipped.length > 0 && (
+                <span className="text-muted-foreground">
+                  {t("sync.bourso.skipped.count", { count: skipped.length })}
+                </span>
+              )}
             </p>
           )}
         </PanelStatus>
@@ -212,6 +222,21 @@ export function BoursoPanel({ onConnected }: BoursoPanelProps = {}) {
         >
           {visibleError}
         </PanelError>
+      )}
+
+      {skipped.length > 0 && (
+        <PanelSection title={t("sync.bourso.skipped.title")}>
+          <ul className="space-y-1 py-1 text-sm text-muted-foreground">
+            {skippedPers.map((entry, index) => (
+              <li key={index}>
+                {entry.accountName && entry.lastSyncedAt
+                  ? t("sync.bourso.skipped.per", { name: entry.accountName, date: formatDate(entry.lastSyncedAt) })
+                  : t("sync.bourso.skipped.perNew")}
+              </li>
+            ))}
+            {thirdPartyCount > 0 && <li>{t("sync.bourso.skipped.thirdParty", { count: thirdPartyCount })}</li>}
+          </ul>
+        </PanelSection>
       )}
 
       {!connected && authState === "IDLE" && (

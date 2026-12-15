@@ -1,6 +1,6 @@
 # Feature: Multi-account family system
 
-> Last updated: 2026-11-06 (password-less members, activation with SSO, group-managed admins)
+> Last updated: 2026-12-13
 
 ## Context
 
@@ -49,6 +49,13 @@ It is deliberately **not** called on the `mfaRequired` branch — no session exi
 `HistoryService.buildHistory / buildIntradayHistory / buildPnl` validate that **every** requested account belongs to the caller's member via a shared `assertOwnership(accounts, memberId)` helper. A `null` memberId is treated as a programming error (`IllegalArgumentException`) rather than a "skip validation" signal — closing a latent path that previously returned accounts unscoped. Foreign accounts raise `ResourceNotFoundException` (404, not 403, so existence isn't leaked).
 
 ### Sharing system
+
+The family dashboard reads both sharing levels at once for a single other
+member and skips private resources. For several owners it fetches shared
+accounts and goals in two queries.
+Each manual grant must match both resource and owner, including explicitly selected
+hidden accounts. Sharing all accounts excludes hidden ones. Valuations use the
+owner’s share, and a wallet offsets only its own listed pockets.
 
 Members choose what to share via `SharingSettings` per resource type (`ACCOUNT`, `GOAL`):
 
@@ -104,12 +111,14 @@ Activation also revokes the admin's ability to **impersonate** the member. As so
 as a member has set their own password (`activated=true`), the admin can no longer
 switch into their profile and browse their data:
 
-- **Backend (authoritative):** `UserContext.getMemberIdOverride()` honors `?memberId=X`
-  only when X is the admin's own member id, or when member X has no activated login
-  (a true managed profile: child / no-login / login created but not yet activated).
-  Overriding to an **activated** member throws `403 "Cannot access an independent
-  member's data"`. This is the single choke point through which every controller
-  scopes data (`currentMemberId()`), so all endpoints are covered at once.
+- **Backend (authoritative):** `Auth::effective_member` (`backend-rs/src/auth/mod.rs`) honors `?memberId=X`
+  only for an `AuthMethod::Session` admin when X is the admin's own member id, or when member X
+  is a managed profile with no independent login (no `app_user`, or a managed `MEMBER` user with
+  `is_activated = false` and an empty `password_hash`). Any activated user, any `ADMIN` user
+  (including an unactivated peer admin during `ADMIN_RECOVERY_ENABLED=true`), any user with a
+  password set, or any non-managed user is treated as independent and rejected with `403 "Cannot
+  access an independent member's data"`. This is the single choke point through which every
+  handler scopes data (`auth.member_id`), so all endpoints are covered at once.
 - **Frontend (UX):** admin users get a visible sidebar profile switcher. It is
   built from `selectSwitchableMembers()` (`frontend/src/features/family/members.ts` =
   `managed && !activated`) so independent members cannot be impersonated from
@@ -204,8 +213,9 @@ An activated (independent) member is **no longer protected** from deletion — t
 admin who runs the instance may remove anyone. `FamilyService.deleteMember(id,
 requesterMemberId)` keeps only two guards so the instance stays usable:
 
-1. **Self-delete** — an admin cannot delete their own member (`id == requesterMemberId`
-   → 403 "Cannot delete your own account"), avoiding a lock-out.
+1. **Self-delete** — an admin cannot delete their own member (`id == auth.user.member_id`
+   → 403 "Cannot delete your own account"), avoiding a lock-out. The check always compares against
+   the authenticated admin's own `member_id`, never an impersonated `?memberId=` override.
 2. **Last administrator** — if the target's `AppUser.role == ADMIN` and
    `AppUserRepository.findAllByRoleForUpdate(ADMIN)` returns at most one row, deletion is
    refused (403 "Cannot delete the last administrator"). The admin rows are locked
@@ -230,16 +240,16 @@ Step 3 is critical: without it, the next request would fail because the old JWT 
 ### Key files
 
 **Backend:**
-- `backend/src/main/java/com/picsou/model/FamilyMember.java` — member profile entity
-- `backend/src/main/java/com/picsou/model/AppUser.java` — login entity (username, passwordHash, role, member FK)
-- `backend/src/main/java/com/picsou/model/SharingSettings.java` — per-resource sharing level
-- `backend/src/main/java/com/picsou/model/SharedResource.java` — individual resource sharing (MANUAL mode)
-- `backend/src/main/java/com/picsou/service/UserContext.java` — request-scoped helper, handles memberId override for admins
-- `backend/src/main/java/com/picsou/service/FamilyService.java` — member CRUD, activation tokens, sharing settings
-- `backend/src/main/java/com/picsou/service/FamilyViewService.java` — family dashboard aggregation
-- `backend/src/main/java/com/picsou/controller/FamilyController.java` — `/api/family/members` (admin-only), `/api/family/sharing`
-- `backend/src/main/java/com/picsou/controller/FamilyViewController.java` — `/api/family/dashboard`
-- `backend/src/main/java/com/picsou/controller/AuthController.java` — `/api/auth/activate/{token}`
+- `backend-rs/src/ledger/model.rs` — member profile entity
+- `backend-rs/src/auth/users.rs` — login entity (username, passwordHash, role, member FK)
+- `SharingSettings.java` — per-resource sharing level
+- `SharedResource.java` — individual resource sharing (MANUAL mode)
+- `UserContext.java` — request-scoped helper, handles memberId override for admins
+- `FamilyService.java` — member CRUD, activation tokens, sharing settings
+- `FamilyViewService.java` — family dashboard aggregation
+- `backend-rs/src/family/members.rs` — `/api/family/members` (admin-only), `/api/family/sharing`
+- `backend-rs/src/family/view.rs` — `/api/family/dashboard`
+- `backend-rs/src/setup_auth/` — `/api/auth/activate/{token}`
 
 **Frontend:**
 - `frontend/src/stores/profile-store.ts` — `activeMemberId`, `viewMode` (own/managed/family)
@@ -300,7 +310,7 @@ Admin selects their own account
 - **Username change requires token rotation**: `PATCH /api/auth/username` must re-issue the JWT cookies. If you only update the DB row, the existing tokens still carry the old username — the filter can't find the user → immediate 401 on next request.
 - **`isIndependent` in frontend must include `managed`**: The display logic for a member's status in `FamilySettingsPage` uses `isIndependent = member.managed && member.hasLogin && member.activated`. Without `managed`, admin users (who are also `hasLogin && activated`) would show "Compte indépendant" instead of "Administrateur".
 - **Member deletion cascades everything — but order matters**: `FamilyService.deleteMember(id, requesterMemberId)` must delete the loaded `AppUser` **before** the member. `AppUser.member` is a non-nullable `@OneToOne`; deleting the member while a managed `AppUser` still references it makes Hibernate throw `TransientObjectException` at flush (before any SQL), so the DB `ON DELETE CASCADE` never runs. After the `AppUser` is removed, `memberRepository.delete(member)` cascades the rest (accounts, goals, sessions…) at the DB level. A Mockito `InOrder` test (`FamilyServiceTest.deleteMember_withLogin_deletesUserBeforeMember`) locks the ordering; a true flush test isn't possible because the PG-specific schema (`TIMESTAMPTZ`, native enums) won't replay on H2 (see "Member deletion" and `docs/conventions/testing.md`). Only two 403 guards remain — self-delete and last-admin (see "Member deletion"). Activated members are deletable (the old "cannot delete an activated member" rule was removed). The frontend requires retyping the display name (`ConfirmDialog confirmPhrase`) before deleting an activated member, and surfaces any backend error inside the dialog via `formatApiError` (see `docs/conventions/error-handling.md`).
-- **Cannot impersonate an activated member**: `UserContext.getMemberIdOverride()` throws 403 when an admin's `?memberId=X` targets an activated (independent) member other than themselves. The sidebar switcher hides them via `selectSwitchableMembers`, but the backend is the authoritative guard — never rely on the frontend filter alone.
+- **Cannot impersonate independent members or peer admins**: `Auth::effective_member` returns 403 when an admin's `?memberId=X` targets any activated user, any `ADMIN` user (even when deactivated during `ADMIN_RECOVERY_ENABLED=true`), any user with a password set, or any non-managed profile other than themselves. The sidebar switcher hides them via `selectSwitchableMembers`, but the backend is the authoritative guard — never rely on the frontend filter alone.
 - **Yahoo Finance null closes**: Yahoo can return `null` in historical price arrays for non-trading days. Must check `close == null` before unboxing to avoid NPE.
 - **Profile switch cache**: TanStack Query cache is global. The sidebar switcher must invalidate queries on every effective switch; otherwise the old member's data persists visually.
 - **Cross-user leak on a shared browser**: query keys are not scoped by user and `activeMemberId` is persisted to localStorage, so every auth-boundary crossing MUST `queryClient.clear()` + `useProfileStore.getState().reset()` — centralised in `resetClientState` (`frontend/src/lib/reset-client-state.ts`), wired into `useLogout` (logout) and `useLoginWithRememberMe`/`useVerifyMfa` (login). Otherwise the next person to log in on the same device briefly sees the previous user's balance/history (and, for an admin re-login, the stale `?memberId` returns another member's real data). Regression that prompted the fix: a member reported seeing "un solde et historique qui n'est pas du tout le sien" on first login. A related **identity** bleed — entering one user's credentials but landing on *another* user's account — is the server-side cookie-severing case in [mfa-and-remember-me.md](./mfa-and-remember-me.md#cross-identity-session-bleed-at-login).

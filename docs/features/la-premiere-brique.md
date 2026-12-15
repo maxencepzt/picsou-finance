@@ -1,0 +1,182 @@
+# Feature: La Première Brique connector (`premiere-brique-auth`)
+
+> Last updated: 2026-12-14
+
+## Context
+
+La Première Brique (LPB) is a French real-estate crowdlending platform: members lend to property
+operations (and a few rental products) through many small loans, each repaid on its own schedule.
+It has no API for members, so a browser sidecar signs in as the member and downloads the two exports
+the web app offers: the portfolio (loans and instalments) and the wallet's operations. The backend
+connector turns that read into `CROWDFUNDING` and `CHECKING` accounts (issue #1045).
+
+## How it works
+
+### Backend connector
+
+`/api/premiere-brique` (see `backend-rs/docs/API.md`): `POST /auth` with the e-mail and password
+signs in through the sidecar and stores the session (the browser's cookies, encrypted) in
+`sidecar_session` (bank `PREMIERE_BRIQUE`, migration V170 / SQLite V17), then queues the first
+import; `POST /sync`, `GET /status`, `DELETE /session`. No password is stored. The scheduled sync
+(`premiere-brique` in `member_sync`) reuses the session and never signs in: LPB's form carries a
+reCAPTCHA, so an expired session (`SESSION_EXPIRED`, `INVALID_SESSION_STATE`) ends it and waits for
+the member. A challenge during sign-in or the required investments export
+reports `CAPTCHA_BLOCKED`. A challenge during the optional wallet export
+leaves the portfolio partial, with `snapshotComplete=false`.
+
+Picsou saves the refreshed cookies in a separate transaction before decoding
+the portfolio. They survive a failed validation or a rollback of the account
+writes. A successful wallet read also lets the adapter retain changes to
+existing first-party cookies before the exports. If the required export fails,
+the adapter can return that renewal with the collection error. An expired
+session or an explicit challenge cannot issue a renewal-only response.
+The following accounts use the provider "La Première Brique".
+
+| Account | External id | Type | Balance |
+|---------|-------------|------|---------|
+| A loan still owing capital | `premiere_brique_loan_<loanId>` | `CROWDFUNDING` | capital still owed; the amount invested in `provider_invested_eur` |
+| A subscription to a project still collecting | `premiere_brique_pending_<project key>` | `CROWDFUNDING` | amount subscribed, net of cancellations |
+| The wallet | `premiere_brique_wallet` | `CHECKING` | LPB's wallet balance (net of the CSG / CRDS and income tax LPB withholds) |
+
+A loan repaid before its first import gets no account; one already imported is kept, at 0. When a
+project's collection closes, its subscription account takes the loan's external id, so the account
+and its history carry on. An account the snapshot no longer lists (a cancelled subscription) is
+kept at 0. When the sidecar could not read the wallet export, or the wallet's operations do not add
+up to its balance (`walletReconciled: false`), the subscription accounts with no loan yet are left
+as they were; a subscription whose project now has a loan is still adopted by it. The project key is
+the name lower-cased, letters, digits and single spaces only (the wallet's labels carry emoji the
+loans' names do not); its external id replaces the spaces with hyphens (`Le Sapin` →
+`premiere_brique_pending_le-sapin`). Loans and wallet operations are not imported as transactions yet.
+
+### Sidecar
+
+`app.lapremierebrique.fr` is server-rendered Rails (Devise sign-in, Hotwire Turbo) behind Cloudflare.
+Its sign-in form posts a reCAPTCHA v3 token (action `login`); with a low score LPB answers "La
+vérification ReCaptcha a échoué" and shows a v2 checkbox. Headless Chromium was refused, so the sidecar
+runs a headful Camoufox (Firefox, `humanize=True`) under the shared Xvfb entrypoint, on the
+`sidecar-camoufox` base, like `amex-auth` and `bnp-auth`. Nothing else is done about the reCAPTCHA.
+
+1. `POST /initiate` (e-mail, password) opens `/fr/users/sign_in`, types both fields at human speed,
+   ticks "Se souvenir de moi", waits for the page's reCAPTCHA token and sends the form. Leaving the
+   sign-in page is success: the browser's cookies come back as `sessionState`. LPB asks for no second
+   factor, so there is no `/complete`. Staying on the page with the reCAPTCHA message is
+   `CAPTCHA_BLOCKED`; with "E-mail ou mot de passe incorrect.", `INVALID_CREDENTIALS`; with any other
+   message, `UPSTREAM_FORMAT_CHANGED` (an unknown refusal is not reported as a wrong password).
+2. `POST /portfolio` (`sessionState`) restores the cookies, reads the wallet balance ("Solde") on the
+   dashboard, then clicks the export button on `/fr/investissements` (`#export-button`). LPB answers
+   that `POST /fr/investissements/exports` with 204, builds the `.xlsx` and pushes a short-lived signed
+   S3 URL over ActionCable (`/cable`, `ExportChannel`, `message.export_url`) to the channel's current
+   listeners, so the sidecar clicks once the page's subscription is confirmed (or after 15 s). It reads
+   that frame from the page's WebSocket, downloads the file outside the page (no redirect, only from LPB's
+   bucket under `/store/export/`) and parses it. It then does the same on `/fr/mon-compte/portefeuille`,
+   whose export form (`POST /fr/mon-compte/portefeuille/exports`) yields every wallet operation since
+   the account opened. A redirect back to the sign-in page is `SESSION_EXPIRED`.
+
+The export has three sheets, each a note line, a header line, then rows; columns are found by header:
+
+- **Mes prêts - Opération** and **Mes prêts - Locatif**: one row per loan. A loan's balance is the
+  capital still owed, `Montant investi` less the capital repaid, and 0 once LPB marks it repaid.
+- **Mes revenus**: every instalment, paid or scheduled. A loan whose project has a scheduled instalment
+  already past due is late (LPB keeps the status "Finalisée" on such a project). For every other
+  running loan, the capital owed must equal the "Capital restant dû avant paiement" of its project's
+  next scheduled instalment, or nothing is returned (`PORTFOLIO_INCOMPLETE`). Only loans with capital
+  still owed and a scheduled instalment to compare with are checked: a loan whose capital is back but
+  that LPB has not marked repaid yet has nothing left to check. Rental loans are not checked yet: their
+  schedule (coupons) has not been seen on a live account.
+
+`/portfolio` returns every loan, every instalment of the schedule (paid or scheduled, gross, with
+its capital, interest, bonus and penalty parts; LPB's schedule is per project, so an instalment names
+its project and rank, not a loan), the wallet balance and every wallet operation. The portfolio is
+read and checked first; if the wallet export then fails, `walletOperations`, `walletOperationsTotalEur`
+and `walletReconciled` are null and the rest is still returned (an expired session still fails the
+read). An operation keeps LPB's own `status` next to `succeeded` (only "Réussi"), and `executedAt`
+carries the Paris offset LPB's wall-clock time leaves implicit. Each
+operation has a kind read from its label: `SUBSCRIPTION`, `SUBSCRIPTION_CANCELLED`, `REPAYMENT` (with
+its project and instalment number), `CSG_CRDS`, `INCOME_TAX`, `TOP_UP`, `WALLET_INTEREST`, `GIFT_CODE`,
+`WITHDRAWAL` or `OTHER`. LPB credits a repayment gross, then debits the CSG / CRDS and the income-tax
+advance as two operations: the net is their sum. `walletReconciled` says whether the successful
+operations add up to the dashboard balance within 5 cents: LPB rounds each withholding line to the
+cent, and on a live account with about 500 of them the sum was one cent short of the balance, read in
+the same session. A larger gap (a movement landing between the reads, a missing line) is reported, not
+refused; `walletOperationsTotalEur` carries the sum. `operationId` hashes the label, amount and execution time (numbered when
+several lines share all three), since the export has no id either.
+
+LPB lists a loan in its portfolio export only once the project's collection closes. Until then the
+subscription is only a wallet debit, so `pendingSubscriptions` lists, per project with no loan yet, the
+successful subscriptions less their cancellations (a fully cancelled project drops out), with the
+first subscription time and the operations behind it. Names are matched without emoji and case: the
+wallet's labels carry emoji ("🎄") the loans' names do not. An emoji's variation selector (U+FE0F in
+"🏗️") goes with it, and accents are composed first, so a combining accent matches the letter. It is null when the wallet operations are.
+
+`snapshotComplete` is true only when both exports were read. If the browser closes after the loans
+are read, the adapter returns the wallet's verified cookies, or the original session if unchanged.
+
+The export carries no loan id: `loanId` is a hash of the product, the project name and the collection
+date (the member's own subscription date, set on every row), so it is stable from one export to the
+next. Two subscriptions to one project on one day are one
+loan. One browser runs at a time.
+
+### Key files
+
+- `backend-rs/src/connectors/premiere_brique/` — routes, sign-in, import strategy, account mapping
+- `backend-rs/migrations/V170__premiere_brique_sidecar_session.sql`, `backend-rs/src/db/sqlite/migrations/V17__premiere_brique_sidecar_session.sql`
+- `frontend/src/components/sync/PremiereBriquePanel.tsx` — the shared sidecar panel, no second factor
+
+- `services/premiere-brique-auth/main.py` — endpoints, browser plumbing, request guard, export socket
+- `services/premiere-brique-auth/export_parser.py` — loans, instalments, late detection, schedule check,
+  wallet operations and balance text
+- `services/premiere-brique-auth/xlsx.py` — bounded, standard-library `.xlsx` reader
+- `backend-rs/src/sidecars.tsv`, `docker/*.yml`, `charts/picsou/values.yaml` — wiring
+  (`PREMIERE_BRIQUE_AUTH_URL`, Compose profile `premiere-brique`)
+
+## Technical choices
+
+| Choice | Why | Rejected alternative |
+|--------|-----|----------------------|
+| Camoufox, headful, `humanize` | Headless Chromium's sign-in was refused by the reCAPTCHA | Chromium; solving or bypassing the reCAPTCHA |
+| The app's own `.xlsx` export | Complete (every loan and instalment), stable columns, no pagination | Parsing the HTML and Turbo Stream cards |
+| Export URL read from the socket | Does not depend on how the page triggers the download | Waiting for a browser download |
+| Standard-library `.xlsx` reader | No new dependency in the shared base image | `openpyxl` |
+| Capital owed, checked against the schedule | The figure the member gets back; two of LPB's sheets must agree | Invested amount, or capital plus accrued interest |
+
+## Gotchas / Pitfalls
+
+- The service is `premiere-brique-auth`, not `lpb-auth`: `lbp-auth` is La Banque Postale.
+- The reCAPTCHA score varies between attempts from the same address: a sign-in may need a retry later.
+  The sidecar never retries on its own.
+- LPB withholds CSG/CRDS and the income-tax advance on every interest payment: the wallet only ever
+  keeps the net amount. The portfolio export holds gross figures only; the wallet export has the
+  withholdings as their own operations.
+- On the wallet page the export is a real form: it is submitted (`requestSubmit`), not clicked.
+- The export link sits in a `max-md:visually-hidden` block: in Camoufox's window it can be 1 px, and
+  Playwright refuses to click it. The sidecar dispatches the click event instead (rails-ujs handles it
+  from the document).
+- The session is read with `context.cookies()`, never `storage_state()`: once LPB has written to
+  localStorage, `storage_state()` opens a throwaway page with `bypassServiceWorker`, which Camoufox's
+  Firefox refuses while the context blocks service workers (`bricks-auth` met the same refusal).
+- The browser is launched with the outbound proxy (`proxy_from_env`): the export download runs in
+  Playwright's driver, outside the page, and would not follow `HTTPS_PROXY` otherwise.
+- The cookie banner (Cookiebot) is not on the allowed hosts, so it never covers the form.
+- LPB's own script follows the pushed export URL to download the file, as a navigation Firefox does
+  not hand to the route handler. The request guard would close the browser on that off-list hop and
+  fail the export at random (whichever of the page and the sidecar's download came first). A plain
+  GET of the exact URL pushed over the page's socket is therefore logged, not an escape: the browser
+  goes nowhere the sidecar is not going itself. Every URL LPB pushes is registered, compared by
+  host, path and query (host case and an explicit `:443` aside), within the redirect cap; any other
+  off-list hop still closes it. The context refuses downloads, so the page's own copy of the file is
+  cancelled rather than saved in the container.
+- The app's scripts come from a CloudFront distribution: `*.cloudfront.net` is allowed for passive
+  script, stylesheet and image loads only.
+- Picsou Desktop does not ship Camoufox sidecars, so `premiere-brique-auth` is Docker/Kubernetes only.
+
+## Tests
+
+- `backend-rs/tests/integration/connectors/premiere_brique.rs` — sign-in, account mapping, subscription
+  becoming a loan, cancelled and unknown subscriptions, totals, expired session, refused reCAPTCHA
+- `frontend/src/demo/premiere-brique.test.ts` — demo-mode endpoints
+
+- `services/premiere-brique-auth/test_export_parser.py` — balances, late loans, schedule check, ids,
+  `.xlsx` limits, wallet text, on synthetic workbooks (`xlsx_fixture.py`)
+- `services/premiere-brique-auth/test_main.py` — allowed hosts, request guard, export frame, endpoint
+  status mapping
+- `services/premiere-brique-auth/test_sidecar_auth.py` — shared sidecar-key contract

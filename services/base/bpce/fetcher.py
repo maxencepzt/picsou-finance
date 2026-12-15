@@ -9,7 +9,7 @@ a parse error, a malformed page or an exceeded page cap on it raises `UpstreamUn
 or `UpstreamFormatChanged`). Any other account that cannot
 be read or serialised is left out of `accounts` and listed in `unavailable`
 (`{externalId, kind, code}`, synthesis order). `replay.SessionExpired` always
-propagates (main.py replays once), as do `InvalidSessionState` and `HostNotAllowed`
+propagates (AccountRead retries only a rejected bearer), as do `InvalidSessionState` and `HostNotAllowed`
 raised outside the loan token and the PER detail. Nothing read from the bank (balance, label, IBAN) or
 the token is logged or put in an error message: errors carry a stable code and a
 fixed text.
@@ -73,6 +73,10 @@ HISTORY_DAYS = 365
 MAX_PAGES_PER_ACCOUNT = 60
 
 
+class TokenRefused(replay.SessionExpired):
+    """A read rejected the bearer. The SSO session may still issue a new one."""
+
+
 class FetchError(Exception):
     """Base class. `code` is the stable, caller-facing error code; messages are fixed."""
 
@@ -127,7 +131,7 @@ async def _get_json(
         # name alone (ReadTimeout, ConnectError...) is safe to log.
         raise UpstreamUnavailable("Upstream request failed", cause=type(exc).__name__) from None
     if status == 401:
-        raise replay.SessionExpired("Token no longer accepted")
+        raise TokenRefused("Token no longer accepted")
     if status != 200:
         raise UpstreamUnavailable("Upstream answered an unexpected status", cause=f"status-{status}")
     try:
@@ -572,7 +576,14 @@ async def fetch_import(
                 import_cards=site.cards,
                 provisional_kinds=site.provisional_kinds,
             )
-        except accounts_parser.ParseError:
+        except accounts_parser.ParseError as exc:
+            # Field path only (the parser names fields and positions, never a value):
+            # which part of the synthesis did not match the observed format.
+            log.warning(
+                "synthesis unreadable: code=%s rejected=%s",
+                exc.code,
+                accounts_parser._reason(exc),
+            )
             raise UpstreamFormatChanged("Synthesis does not match the observed format") from None
 
         since = accounts_parser._today(today) - timedelta(days=HISTORY_DAYS)

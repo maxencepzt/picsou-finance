@@ -99,9 +99,9 @@ export function PropertyValuationCard({ accountId, metadata, currentValue }: Pro
             {result.lowValue != null && result.highValue != null && (
               <p className="text-sm text-muted-foreground">
                 {t('property.valuation.range')}{' '}
-                <CurrencyDisplay value={result.lowValue} className="tabular-nums" />
+                <CurrencyDisplay value={result.lowValue} className="tabular-nums text-foreground" />
                 {' – '}
-                <CurrencyDisplay value={result.highValue} className="tabular-nums" />
+                <CurrencyDisplay value={result.highValue} className="tabular-nums text-foreground" />
               </p>
             )}
 

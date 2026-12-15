@@ -1,9 +1,13 @@
-import '@testing-library/jest-dom'
+import '@testing-library/jest-dom/vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ReactNode } from 'react'
+import de from '@/i18n/locales/de.json'
+import en from '@/i18n/locales/en.json'
+import es from '@/i18n/locales/es.json'
+import fr from '@/i18n/locales/fr.json'
 
 const { apiGet, apiPost, apiDelete } = vi.hoisted(() => ({
   apiGet: vi.fn(),
@@ -147,7 +151,7 @@ describe('BankSyncTab Wise connection', () => {
     apiGet.mockReset()
   })
 
-  it('says the Jars are missing under a Wise row and opens the Wise Jars connector', async () => {
+  it('shows the Wise Jars hint under a Wise row and opens the Wise Jars connector', async () => {
     const onOpenWiseJars = vi.fn()
     givenStatuses([WISE_CONNECTION], WISE_DISCONNECTED)
 
@@ -188,4 +192,234 @@ describe('BankSyncTab Wise connection', () => {
     expect(screen.queryByText('sync.banks.wiseJarsMissing')).not.toBeInTheDocument()
     expect(apiGet).not.toHaveBeenCalledWith('/wise/status')
   })
+})
+
+describe('Wise Jars copy across locales (#761)', () => {
+  const locales = { fr, en, de, es } as const
+
+  // None of these strings may still claim Enable Banking / the bank connection cannot see Wise Jars.
+  const categoricalMissing = {
+    fr: /ne passent pas par cette connexion|ne les voit pas|non couvertes/i,
+    en: /do not come through this connection|cannot see/i,
+    de: /kommen nicht über diese Verbindung|sieht sie nicht|nicht sieht/i,
+    es: /no llegan por esta conexión|no los ve|no ve/i,
+  }
+
+  const doubleCountWarning = {
+    fr: /en double/i,
+    en: /twice/i,
+    de: /doppelt/i,
+    es: /por duplicado/i,
+  }
+
+  const notBothWarning = {
+    fr: /pas les deux/i,
+    en: /not connect both/i,
+    de: /nicht beide/i,
+    es: /no conectes ambos/i,
+  }
+
+  it.each(Object.entries(locales))(
+    '%s explains Enable Banking Control Panel selection and warns against double counting',
+    (lang, locale) => {
+      const key = lang as keyof typeof locales
+      const hints = [
+        locale.sync.banks.wiseJarsMissing,
+        locale.sync.banks.wiseJarsConnected,
+        locale.sync.wise.intro,
+      ]
+
+      for (const text of hints) {
+        expect(text).not.toMatch(categoricalMissing[key])
+        expect(text).toMatch(/Enable Banking/)
+        expect(text).toMatch(/Control Panel/)
+        expect(text).toMatch(doubleCountWarning[key])
+      }
+
+      expect(locale.addAccount.desc.wise).not.toMatch(categoricalMissing[key])
+      expect(locale.addAccount.desc.wise).toMatch(/Enable Banking/)
+      expect(locale.addAccount.desc.wise).toMatch(notBothWarning[key])
+    },
+  )
+})
+
+describe('BankSyncTab Enable Banking auth launch', () => {
+  const AUTH_LINK = 'https://tilisy.enablebanking.com/auth/session-123'
+  const originalLocation = window.location
+  let assignedHref: string | null = null
+
+  function stubLocation() {
+    assignedHref = null
+    const loc = {
+      ...originalLocation,
+      pathname: '/sync',
+      search: '?tab=banks',
+      get href() {
+        return assignedHref ?? 'http://127.0.0.1:41234/sync?tab=banks'
+      },
+      set href(value: string) {
+        assignedHref = value
+      },
+    }
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      writable: true,
+      value: loc,
+    })
+  }
+
+  beforeEach(() => {
+    stubLocation()
+    apiGet.mockReset()
+    apiPost.mockReset()
+    apiDelete.mockReset()
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/sync/status') return Promise.resolve({ data: FAILED_CONNECTIONS })
+      if (url === '/sync/countries') return Promise.resolve({ data: ['FR'] })
+      if (url === '/sync/institutions') {
+        return Promise.resolve({
+          data: [{ id: 'BNP::FR::personal', name: 'BNP Paribas', country: 'FR', psuType: 'personal' }],
+        })
+      }
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+  })
+
+  afterEach(() => {
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      writable: true,
+      value: originalLocation,
+    })
+  })
+
+  it('leaves for the bank consent page', async () => {
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/initiate') return Promise.resolve({ data: { requisitionId: 'req-1', authLink: AUTH_LINK } })
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    renderTab()
+    const searchInput = await screen.findByPlaceholderText('sync.banks.searchPlaceholder')
+    fireEvent.change(searchInput, { target: { value: 'BNP' } })
+    const connectBtn = await screen.findByRole('button', { name: 'sync.banks.connect' })
+    fireEvent.click(connectBtn)
+
+    await waitFor(() => {
+      expect(assignedHref).toBe(AUTH_LINK)
+    })
+  })
+
+  it('refuses to navigate to a non-HTTP authLink scheme and shows an error', async () => {
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/initiate') {
+        return Promise.resolve({ data: { requisitionId: 'req-1', authLink: 'javascript:alert(1)' } })
+      }
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    renderTab()
+    const searchInput = await screen.findByPlaceholderText('sync.banks.searchPlaceholder')
+    fireEvent.change(searchInput, { target: { value: 'BNP' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'sync.banks.connect' }))
+
+    expect(await screen.findByText('sync.banks.initiateError')).toBeInTheDocument()
+    expect(assignedHref).toBeNull()
+  })
+})
+
+describe('BankSyncTab authorized empty session (#752)', () => {
+  const NO_ACCOUNTS_CONNECTION = {
+    id: 7,
+    institutionId: 'Wise::BE::personal',
+    institutionName: 'Test Bank',
+    status: 'FAILED',
+    errorCode: 'ENABLE_BANKING_NO_ACCOUNTS',
+    lastSyncedAt: null,
+  }
+
+  beforeEach(() => {
+    apiGet.mockReset()
+    apiPost.mockReset()
+    apiDelete.mockReset()
+    apiGet.mockImplementation((url: string) => {
+      if (url === '/sync/status') return Promise.resolve({ data: [NO_ACCOUNTS_CONNECTION] })
+      if (url === '/sync/countries') return Promise.resolve({ data: ['FR'] })
+      return Promise.reject(new Error(`Unexpected GET ${url}`))
+    })
+  })
+
+  it('explains restricted mode and offers reconnect without retry', async () => {
+    apiPost.mockImplementation((url: string) => {
+      if (url === '/sync/7/reconnect') return Promise.resolve({ data: { requisitionId: 'auth-9', authLink: '' } })
+      return Promise.reject(new Error(`Unexpected POST ${url}`))
+    })
+
+    renderTab()
+
+    const label = await screen.findByText('Test Bank')
+    const card = label.closest('[data-testid="bank-connection"]')!.parentElement as HTMLElement
+
+    expect(within(card).getByText('sync.connectionStatus.NO_ACCOUNTS')).toBeInTheDocument()
+    expect(within(card).getByRole('alert')).toHaveTextContent('sync.banks.noAccountsError')
+    expect(within(card).queryByTitle('sync.banks.retry')).not.toBeInTheDocument()
+
+    fireEvent.click(within(card).getByRole('button', { name: 'sync.banks.reconnect' }))
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith('/sync/7/reconnect')
+    })
+  })
+
+  it('shows the translated restricted-mode error when the OAuth callback returns ENABLE_BANKING_NO_ACCOUNTS', async () => {
+    apiPost.mockRejectedValueOnce({
+      response: {
+        status: 422,
+        data: { code: 'ENABLE_BANKING_NO_ACCOUNTS', detail: 'raw English backend message' },
+      },
+    })
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    render(
+      <MemoryRouter initialEntries={['/sync/callback?code=eb-code&state=eb-state']}>
+        <QueryClientProvider client={client}>
+          <BankSyncTab />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText('sync.banks.callbackError: sync.banks.noAccountsError')).toBeInTheDocument()
+    expect(screen.queryByText('sync.banks.callbackDone')).not.toBeInTheDocument()
+  })
+
+  it('surfaces an OAuth error the bank sends back instead of a code', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    render(
+      <MemoryRouter initialEntries={['/sync/callback?error=access_denied&error_description=Bank+cancelled']}>
+        <QueryClientProvider client={client}>
+          <BankSyncTab />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+
+    expect(await screen.findByText('sync.banks.callbackError: Bank cancelled')).toBeInTheDocument()
+    expect(apiPost).not.toHaveBeenCalledWith('/sync/complete', expect.anything())
+  })
+
+  it.each(Object.entries({ fr, en, de, es }))(
+    '%s mentions the Enable Banking Control Panel for restricted-mode copy',
+    (_lang, locale) => {
+      expect(locale.sync.connectionStatus.NO_ACCOUNTS.trim().length).toBeGreaterThan(0)
+      for (const text of [
+        locale.sync.banks.noAccountsError,
+        locale.sync.banks.restrictedModeNote,
+        locale.admin.enableBanking.restrictedModeNote,
+      ]) {
+        expect(text).toMatch(/Enable Banking/)
+        expect(text).toMatch(/Control Panel/)
+      }
+    },
+  )
 })

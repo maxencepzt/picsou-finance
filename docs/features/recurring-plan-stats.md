@@ -42,9 +42,8 @@ gains are null: there is nothing to measure. Every key is always present (`@Json
 
 ### Key files
 
-- `controller/GoalController.java` — `GET /api/goals/{id}/recurring-stats`
-- `service/RecurringPlanStatsService.java`
-- `dto/RecurringStatsResponse.java`
+- Backend: `GET /api/goals/{id}/recurring-stats` was written for the Java backend; its port to the
+  Rust backend (`backend-rs/`) is pending.
 
 ## Technical choices
 

@@ -5,7 +5,7 @@ import { useMoney } from '@/hooks/use-money'
 import { useTableSort, type SortColumns } from '@/hooks/use-table-sort'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { Delta } from '@/components/shared/Delta'
-import { HoldingDetailModal } from '@/components/shared/HoldingDetailModal'
+import { HoldingDetailSheet } from '@/components/shared/HoldingDetailSheet'
 import { HoldingLogo } from '@/components/shared/HoldingLogo'
 import { PriceFreshnessDot } from '@/components/shared/PriceFreshnessDot'
 import { ScrollStrip } from '@/components/shared/ScrollStrip'
@@ -153,7 +153,7 @@ export function PositionsCard({ lines }: { lines: PortfolioLine[] }) {
         </div>
         </TooltipProvider>
       </CardContent>
-      {selected && <HoldingDetailModal line={selected} onClose={() => setSelected(null)} />}
+      {selected && <HoldingDetailSheet line={selected} onClose={() => setSelected(null)} />}
     </Card>
   )
 }

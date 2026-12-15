@@ -49,11 +49,13 @@ export const budgetApi = {
   listRules: () => api.get<CategorizationRule[]>('/categorization-rules').then(r => r.data),
   createRule: (data: CategorizationRuleRequest) =>
     api.post<CategorizationRule>('/categorization-rules', data).then(r => r.data),
+  updateRule: (id: number, data: CategorizationRuleRequest) =>
+    api.put<CategorizationRule>(`/categorization-rules/${id}`, data).then(r => r.data),
   deleteRule: (id: number) => api.delete(`/categorization-rules/${id}`),
   recategorize: () =>
     api.post<{ categorized: number }>('/categorization-rules/recategorize').then(r => r.data),
-  previewRule: (data: RulePreviewRequest) =>
-    api.post<RulePreviewResponse>('/categorization-rules/preview', data).then(r => r.data),
+  previewRule: (data: RulePreviewRequest, signal?: AbortSignal) =>
+    api.post<RulePreviewResponse>('/categorization-rules/preview', data, { signal }).then(r => r.data),
 
   // ─── Cross-account transaction search ────────────────────────────────────
   searchTransactions: (from: string, to: string, accountId?: number, categoryId?: number) => {
@@ -115,6 +117,9 @@ export const budgetApi = {
       .then(r => r.data),
   createRecurring: (data: RecurringSeriesRequest) =>
     api.post<RecurringSeries>('/recurring', data).then(r => r.data),
+  // PUT replaces every editable field: an omitted counterparty, due date or category is cleared.
+  updateRecurring: (id: number, data: RecurringSeriesRequest) =>
+    api.put<RecurringSeries>(`/recurring/${id}`, data).then(r => r.data),
   confirmRecurring: (id: number) =>
     api.post<RecurringSeries>(`/recurring/${id}/confirm`).then(r => r.data),
   ignoreRecurring: (id: number) =>

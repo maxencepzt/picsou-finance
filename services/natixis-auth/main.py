@@ -11,14 +11,16 @@ Auth flow (an OAuth2 authorization code with PKCE, bridged over SAML):
     → password → strong authentication required → code sent by SMS/voice/e-mail
     → {processId, mfaRequired: true, mfaType}
   POST /complete {processId, code}
-    → code verified → SAML response posted back → authorization code
+    → code verified → (passkey registration put off, when asked)
+    → SAML response posted back → authorization code
     → tokens → {sessionState}
   POST /positions {sessionState}
     → refresh-token grant → savings + products → {plans, sessionState}
+    → after rotation only, a failed read can return {sessionState, collectionError}
 
 The refresh token (`offline_access`) is what lets the backend sync without
 anyone at the phone, until Natixis ends the session. It is the only secret
-returned to Java, which encrypts it before storage. The password and the code
+returned to the backend, which encrypts it before storage. The password and the code
 live in memory for one request; neither they nor any token, cookie or
 financial value is ever logged.
 """
@@ -40,7 +42,8 @@ from urllib.parse import parse_qs, quote, urljoin, urlsplit
 import httpx
 from fastapi import HTTPException, Response
 from picsou_sidecar import PendingStore, configure_logging, create_app, otp_field_detail
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from picsou_sidecar.renewal import RenewalOnly, renewal_or_raise
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 from operations_parser import finished_demands, operation_fund_ids, parse_operations
 from savings_parser import SavingsFormatError, fund_code, fund_ids, parse_plans
@@ -102,6 +105,8 @@ _API_PATH = re.compile(
 _FORM_ACTION_RE = re.compile(r'<form[^>]*\baction="([^"]+)"', re.I)
 _INPUT_RE = re.compile(r'<input[^>]*\bname="([^"]+)"[^>]*\bvalue="([^"]*)"', re.I)
 _CSRF_RE = re.compile(r'<meta\s+name="_csrf"\s+content="([^"]+)"', re.I)
+_ERROR_CODE_RE = re.compile(r"[A-Za-z0-9_]{1,64}", re.ASCII)
+_MAX_LOGGED_ERROR_CODES = 5
 
 
 class NatixisError(Exception):
@@ -116,11 +121,15 @@ class NatixisError(Exception):
 # ─── Contract ───────────────────────────────────────────────────────────────
 
 
+MAX_COMPANY_NUMBER = 999_999_999_999_999
+
+
 class InitiateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     email: str = Field(min_length=1, max_length=254)
     password: str = Field(min_length=1, max_length=100)
+    companyNumber: StrictInt | None = Field(default=None, ge=1, le=MAX_COMPANY_NUMBER)
 
 
 class InitiateResponse(BaseModel):
@@ -146,10 +155,13 @@ class SessionResponse(BaseModel):
     sessionState: str
 
 
+MAX_SESSION_LENGTH = 10_000
+
+
 class PositionsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    sessionState: str = Field(min_length=2, max_length=10_000)
+    sessionState: str = Field(min_length=2, max_length=MAX_SESSION_LENGTH)
 
 
 class PositionPayload(BaseModel):
@@ -282,10 +294,23 @@ def _json(response: httpx.Response, what: str) -> Any:
 
 def _error_codes(response: httpx.Response) -> list[str]:
     try:
-        errors = response.json().get("errors") or []
-    except (ValueError, AttributeError):
+        body = response.json()
+    except ValueError:
         return []
-    return [e.get("code") for e in errors if isinstance(e, dict) and isinstance(e.get("code"), str)]
+    errors = body.get("errors") if isinstance(body, dict) else None
+    if not isinstance(errors, list):
+        return []
+    return [e["code"] for e in errors if isinstance(e, dict) and isinstance(e.get("code"), str)]
+
+
+def _sanitize_error_codes(codes: list[str]) -> list[str]:
+    return [code for code in codes if _ERROR_CODE_RE.fullmatch(code)][:_MAX_LOGGED_ERROR_CODES]
+
+
+def _status_message(what: str, response: httpx.Response, codes: list[str] | None = None) -> str:
+    safe = _sanitize_error_codes(_error_codes(response) if codes is None else codes)
+    suffix = f" codes=[{', '.join(safe)}]" if safe else ""
+    return f"{what} answered {response.status_code}{suffix}"
 
 
 def _pkce() -> tuple[str, str]:
@@ -341,27 +366,63 @@ async def _open_login(client: httpx.AsyncClient) -> dict[str, Any]:
     }
 
 
-async def _password_login(client: httpx.AsyncClient, state: dict[str, Any], email: str, password: str) -> None:
-    headers = _idp_headers(state)
-    response = await client.post(f"{IDP}/auth/v1/authenticationModes/search",
-                                 json={"emailOrServerCode": email}, headers=headers)
+async def _search_login_modes(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+) -> set[str]:
+    response = await client.post(
+        f"{IDP}/auth/v1/authenticationModes/search",
+        json=payload,
+        headers=headers,
+    )
     _upstream(response, "login modes")
     if 400 <= response.status_code < 500:
-        raise NatixisError(401, "INVALID_CREDENTIALS", f"login modes answered {response.status_code}")
-    modes = {item.get("mode") for item in _json(response, "login modes").get("items") or [] if isinstance(item, dict)}
+        raise NatixisError(401, "INVALID_CREDENTIALS", _status_message("login modes", response))
+    modes = {
+        mode
+        for item in _json(response, "login modes").get("items") or []
+        if isinstance(item, dict) and isinstance(mode := item.get("mode"), str)
+    }
     if not modes:
         raise NatixisError(401, "INVALID_CREDENTIALS", "No login mode for this e-mail")
+    return modes
+
+
+async def _password_login(
+    client: httpx.AsyncClient,
+    state: dict[str, Any],
+    email: str,
+    password: str,
+    company_number: int | None = None,
+) -> None:
+    headers = _idp_headers(state)
+    modes = await _search_login_modes(client, headers, {"emailOrServerCode": email})
+    if "PASSWORD" not in modes and "PASSWORD_COMPANY_NUMBER" in modes:
+        if company_number is None:
+            raise NatixisError(
+                401,
+                "INVALID_CREDENTIALS",
+                "This e-mail is linked to several companies and requires a company number",
+            )
+        modes = await _search_login_modes(
+            client,
+            headers,
+            {"emailOrServerCode": email, "companyNumber": company_number},
+        )
+        if "PASSWORD" not in modes and "PASSWORD_COMPANY_NUMBER" in modes:
+            raise NatixisError(401, "INVALID_CREDENTIALS", "Natixis rejected the company number")
     if "PASSWORD" not in modes:
         raise NatixisError(501, "MFA_TYPE_UNSUPPORTED", "This account has no password login")
 
     response = await client.post(f"{IDP}/auth/v1/authenticate", json={"password": password}, headers=headers)
     _upstream(response, "password")
     if response.status_code in (401, 403, 400, 404):
-        raise NatixisError(401, "INVALID_CREDENTIALS", f"password answered {response.status_code}")
+        raise NatixisError(401, "INVALID_CREDENTIALS", _status_message("password", response))
     if response.status_code == 423:
         raise NatixisError(429, "RATE_LIMITED", "account locked")
     if response.status_code not in (200, 201):
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"password answered {response.status_code}")
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("password", response))
 
 
 async def _send_code(client: httpx.AsyncClient, state: dict[str, Any]) -> str:
@@ -369,13 +430,14 @@ async def _send_code(client: httpx.AsyncClient, state: dict[str, Any]) -> str:
     headers = _idp_headers(state)
     response = await client.post(f"{IDP}/auth/v1/multiFactorsAuthenticate", headers=headers)
     _upstream(response, "second factor check")
-    if response.status_code != 403 or "strong_authentication_required" not in _error_codes(response):
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"second factor check answered {response.status_code}")
+    codes = _error_codes(response)
+    if response.status_code != 403 or "strong_authentication_required" not in codes:
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("second factor check", response, codes))
 
     response = await client.get(f"{IDP}/auth/v1/strongAuthenticationModes", headers=headers)
     _upstream(response, "second factor modes")
     if response.status_code != 200:
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"second factor modes answered {response.status_code}")
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("second factor modes", response))
     offered = {
         item.get("id")
         for item in _json(response, "second factor modes").get("items") or []
@@ -388,7 +450,7 @@ async def _send_code(client: httpx.AsyncClient, state: dict[str, Any]) -> str:
     response = await client.post(f"{IDP}/auth/v1/strongAuthentications", json={"mode": mode}, headers=headers)
     _upstream(response, "code request")
     if response.status_code not in (200, 201):
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"code request answered {response.status_code}")
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("code request", response))
     href = _json(response, "code request")["_links"]["verification"]["href"]
     state["verificationUrl"] = _trusted(urljoin(IDP + "/", href))
     return mode
@@ -403,24 +465,44 @@ async def _verify_code(client: httpx.AsyncClient, state: dict[str, Any], code: s
     if response.status_code == 423:
         raise NatixisError(429, "RATE_LIMITED", "too many codes")
     if 400 <= response.status_code < 500:
-        raise NatixisError(400, "INVALID_OTP", f"code check answered {response.status_code}")
+        raise NatixisError(400, "INVALID_OTP", _status_message("code check", response))
     if response.status_code not in (200, 201):
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"code check answered {response.status_code}")
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("code check", response))
     strong = _json(response, "code check")["id"]
 
     response = await client.post(f"{IDP}/auth/v1/multiFactorsAuthenticate",
                                  headers={**headers, "strong-authentication": strong})
     _upstream(response, "second factor")
     if response.status_code not in (200, 201):
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"second factor answered {response.status_code}")
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("second factor", response))
+
+
+async def _profile_check(client: httpx.AsyncClient, state: dict[str, Any]) -> httpx.Response:
+    response = await client.post(f"{IDP}/auth/v1/profiles/me/verifications", headers=_idp_headers(state))
+    _upstream(response, "profile check")
+    return response
 
 
 async def _finish_login(client: httpx.AsyncClient, state: dict[str, Any]) -> dict[str, Any]:
     """Profile check → SAML response posted back → authorization code → tokens."""
-    response = await client.post(f"{IDP}/auth/v1/profiles/me/verifications", headers=_idp_headers(state))
-    _upstream(response, "profile check")
+    response = await _profile_check(client, state)
+    codes = _error_codes(response) if response.status_code == 403 else None
+    if response.status_code == 403 and "WEBAUTHN_REGISTRATION_REQUIRED" in codes:
+        # Natixis can ask a new device to register a passkey; the saver space's "later" button
+        # puts that off. Picsou does the same: no key is created and the account is unchanged.
+        # Registering a passkey of its own is ruled out, since a passkey signs in without the
+        # code: Picsou would hold a full login credential.
+        skip = await client.post(f"{IDP}/auth/v1/profiles/me/webauthnRegistrations/CURRENT/skip",
+                                 json={"duration": "SHORT", "reason": "BY_USER"}, headers=_idp_headers(state))
+        _upstream(skip, "passkey registration skip")
+        if skip.status_code not in (200, 201, 204):
+            raise NatixisError(
+                502, "UPSTREAM_FORMAT_CHANGED", _status_message("passkey registration skip", skip),
+            )
+        response = await _profile_check(client, state)
+        codes = None
     if response.status_code not in (200, 201):
-        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"profile check answered {response.status_code}")
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", _status_message("profile check", response, codes))
     saml = _json(response, "profile check")["saml"]
     # The SPA posts the RelayState the IdP leaves out as the string "undefined"; the
     # authorization server expects that field, so it is mirrored as such.
@@ -456,7 +538,7 @@ async def _token(client: httpx.AsyncClient, grant: dict[str, str], refused: str 
     if response.status_code != 200:
         raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", f"token answered {response.status_code}")
     tokens = _json(response, "token")
-    if not isinstance(tokens.get("access_token"), str) or not isinstance(tokens.get("refresh_token"), str):
+    if not all(isinstance(tokens.get(key), str) and tokens[key].strip() for key in ("access_token", "refresh_token")):
         raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", "token answer lacks a token")
     return tokens
 
@@ -486,12 +568,15 @@ async def _employee_id(client: httpx.AsyncClient, access_token: str) -> str:
 
 
 def serialize_session(refresh_token: str, device_id: str, employee_id: str) -> str:
-    return json.dumps({
+    state = json.dumps({
         "v": SESSION_STATE_VERSION,
         "refreshToken": refresh_token,
         "deviceId": device_id,
         "employeeId": employee_id,
     }, separators=(",", ":"))
+    if len(state) > MAX_SESSION_LENGTH:
+        raise NatixisError(502, "UPSTREAM_FORMAT_CHANGED", "session exceeds the positions request limit")
+    return state
 
 
 def parse_session(raw: str) -> dict[str, str]:
@@ -649,7 +734,7 @@ async def initiate(req: InitiateRequest) -> dict:
     try:
         async with _errors("login"):
             state = await _open_login(client)
-            await _password_login(client, state, req.email, req.password)
+            await _password_login(client, state, req.email, req.password, req.companyNumber)
             mode = await _send_code(client, state)
             attempt.update(state)
             attempt["ready"] = ready = True
@@ -699,28 +784,29 @@ async def cancel(req: CancelRequest) -> Response:
     return Response(status_code=204)
 
 
-@app.post("/positions", response_model=PositionsResponse)
-async def positions(req: PositionsRequest) -> dict:
+@app.post("/positions", response_model=PositionsResponse | RenewalOnly)
+async def positions(req: PositionsRequest) -> PositionsResponse | RenewalOnly:
     session = parse_session(req.sessionState)
+    replacement = None
     async with _new_client() as client:
-        async with _errors("positions", POSITIONS_DEADLINE_SECONDS):
-            tokens = await _token(client, {"grant_type": "refresh_token", "refresh_token": session["refreshToken"]})
-            try:
-                read = await collect_plans(client, tokens["access_token"], session["employeeId"])
-            except Exception:
+        try:
+            async with _errors("positions", POSITIONS_DEADLINE_SECONDS):
+                tokens = await _token(client, {"grant_type": "refresh_token", "refresh_token": session["refreshToken"]})
+                state = serialize_session(tokens["refresh_token"], session["deviceId"], session["employeeId"])
                 if tokens["refresh_token"] != session["refreshToken"]:
-                    # The error contract carries no session state, so a rotated
-                    # token is lost here and the next sync will need a new code.
-                    log.warning("Natixis rotated the refresh token and the read failed: the session will need a new code")
-                raise
-            # Natixis hands back the same refresh token today; storing whatever it
-            # returns keeps the session alive if it ever starts rotating them.
-            state = serialize_session(tokens["refresh_token"], session["deviceId"], session["employeeId"])
-            operations = read["operations"]
-            return {
-                "sessionState": state,
-                "plans": [PlanPayload.model_validate(p) for p in read["plans"]],
-                "operationsComplete": operations is not None,
-                "operationsFrom": read["operationsFrom"],
-                "operations": operations or [],
-            }
+                    replacement = state
+                read = await collect_plans(client, tokens["access_token"], session["employeeId"])
+                operations = read["operations"]
+                # Validate before leaving the error boundary. FastAPI's later
+                # response validation cannot recover a token from a rejected body.
+                return PositionsResponse(
+                    sessionState=state,
+                    plans=read["plans"],
+                    operationsComplete=operations is not None,
+                    operationsFrom=read["operationsFrom"],
+                    operations=operations or [],
+                )
+        except HTTPException as exc:
+            # Outside the deadline so a timed-out read can still deliver the grant.
+            # A refused session always follows the normal authentication error path.
+            return renewal_or_raise(replacement, exc)

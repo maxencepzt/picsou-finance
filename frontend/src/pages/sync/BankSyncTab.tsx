@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router'
+import { useLocation, useNavigate, useSearchParams } from 'react-router'
 import { useTranslation } from 'react-i18next'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
@@ -13,7 +13,8 @@ import {
 import { ProviderMark } from '@/components/shared/ProviderMark'
 import { connectionTone } from '@/components/sync/panel-styles'
 import { CheckCircle2, ExternalLink, Landmark, Loader2, PiggyBank, RefreshCw, Trash2 } from 'lucide-react'
-import { extractErrorMessage, formatApiError } from '@/lib/errors'
+import { extractErrorMessage, formatApiError, getErrorCode } from '@/lib/errors'
+import { isHttpUrl } from '@/lib/utils'
 import {
   useBankSyncStatus,
   useCompleteBankSync,
@@ -25,6 +26,16 @@ import {
 } from '@/features/sync/hooks'
 
 type CallbackStatus = 'completing' | 'done' | 'error'
+
+/** Enable Banking authorised the link but shared no account (restricted mode, nothing ticked on the consent screen). */
+const NO_ACCOUNTS_CODE = 'ENABLE_BANKING_NO_ACCOUNTS'
+
+/** Leaves for the bank's consent page; never follows a link that is not plain http(s). */
+function redirectToAuthLink(authLink: string): boolean {
+  if (!isHttpUrl(authLink)) return false
+  window.location.href = authLink
+  return true
+}
 
 const WISE_INSTITUTION = /\bwise\b/i
 
@@ -58,12 +69,6 @@ function WiseJarsHint({ onOpenWiseJars }: { onOpenWiseJars?: () => void }) {
   )
 }
 
-function cleanBankCallbackUrl() {
-  if (window.location.pathname.endsWith('/sync/callback')) {
-    window.history.replaceState(window.history.state, '', '/sync?tab=banks')
-  }
-}
-
 interface BankSyncTabProps {
   onOpenWiseJars?: () => void
 }
@@ -72,6 +77,7 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
   const { t } = useTranslation()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
+  const { pathname } = useLocation()
   const openWiseJars = onOpenWiseJars ?? (() => navigate('/sync?tab=wise'))
 
   const [deleteId, setDeleteId] = useState<number | null>(null)
@@ -81,20 +87,32 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retryingIds, setRetryingIds] = useState<Set<number>>(() => new Set())
   const handledCode = useRef<string | null>(null)
+  const handledError = useRef<string | null>(null)
 
   const { mutate: completeSync } = useCompleteBankSync()
+
+  // Through the router, so the page's own `?tab=` view follows the new URL.
+  const cleanBankCallbackUrl = useCallback(() => {
+    if (pathname.endsWith('/sync/callback')) navigate('/sync?tab=banks', { replace: true })
+  }, [pathname, navigate])
 
   const completeCallback = useCallback((code: string, state: string | null) => {
     completeSync({ code, state }, {
       onSuccess: () => {
         setCallbackStatus('done')
+        setCallbackError(null)
         cleanBankCallbackUrl()
       },
       onError: (err: unknown) => {
         setCallbackStatus('error')
-        setCallbackError(extractErrorMessage(err))
+        if (getErrorCode(err) === NO_ACCOUNTS_CODE) {
+          setCallbackError(t('sync.banks.noAccountsError'))
+          cleanBankCallbackUrl()
+        } else {
+          setCallbackError(extractErrorMessage(err))
+        }
       } })
-  }, [completeSync])
+  }, [completeSync, cleanBankCallbackUrl, t])
 
   useEffect(() => {
     const code = searchParams.get('code')
@@ -102,8 +120,21 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
       handledCode.current = code
       setCallbackStatus('completing')
       completeCallback(code, searchParams.get('state'))
+      return
     }
-  }, [searchParams, completeCallback])
+    // The bank or Enable Banking refused the link: it comes back with `?error=` and no code.
+    const oauthError = searchParams.get('error')
+    if (!oauthError) {
+      handledError.current = null
+      return
+    }
+    if (oauthError !== handledError.current) {
+      handledError.current = oauthError
+      setCallbackStatus('error')
+      setCallbackError(searchParams.get('error_description') || oauthError)
+      cleanBankCallbackUrl()
+    }
+  }, [searchParams, completeCallback, cleanBankCallbackUrl])
 
   const { data: connections, isLoading: connectionsLoading } = useBankSyncStatus()
   const initiateMutation = useInitiateBankSync()
@@ -112,8 +143,7 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
   function handleInitiate(institutionId: string, institutionName: string) {
     initiateMutation.mutate({ institutionId, institutionName }, {
       onSuccess: (data) => {
-        setInitiateError(null)
-        window.location.href = data.authLink
+        setInitiateError(redirectToAuthLink(data.authLink) ? null : t('sync.banks.initiateError'))
       },
       onError: (err: unknown) => {
         setInitiateError(extractErrorMessage(err, t('sync.banks.initiateError')))
@@ -126,7 +156,9 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
       await retryMutation.mutateAsync(id, {
         onSuccess: () => setRetryError(null),
         onError: (err: unknown) => {
-          setRetryError(formatApiError(err, t, 'sync.banks.callbackError'))
+          setRetryError(getErrorCode(err) === NO_ACCOUNTS_CODE
+            ? t('sync.banks.noAccountsError')
+            : formatApiError(err, t, 'sync.banks.callbackError'))
         } })
     } catch {
       // The mutation's onError handler renders the translated failure banner.
@@ -147,7 +179,7 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
     reconnectMutation.mutate(id, {
       onSuccess: (data) => {
         setRetryError(null)
-        if (data.authLink) window.location.href = data.authLink
+        if (data.authLink && !redirectToAuthLink(data.authLink)) setRetryError(t('sync.banks.initiateError'))
       },
       onError: (err: unknown) => {
         setRetryError(formatApiError(err, t, 'sync.banks.initiateError'))
@@ -208,6 +240,8 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
         <PanelSection title={t('sync.banks.connected')} aside={connections.length}>
           <p className="pb-2 text-xs text-pretty text-muted-foreground">{t('sync.banks.psd2ScopeNote')}</p>
           {connections.map(conn => {
+            const isNoAccounts = conn.errorCode === NO_ACCOUNTS_CODE
+            const displayStatus = isNoAccounts ? 'NO_ACCOUNTS' : conn.status
             const isRetrying = retryingIds.has(conn.id)
             const isReconnecting =
               reconnectMutation.isPending && reconnectMutation.variables === conn.id
@@ -218,12 +252,24 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
                   <ProviderMark size="sm" name={conn.institutionName} />
                   <div className="min-w-0 flex-1 space-y-0.5">
                     <p className="truncate text-sm font-semibold text-foreground">{conn.institutionName}</p>
-                    <ConnectionState tone={connectionTone(conn.status)}>
-                      {t(`sync.connectionStatus.${conn.status}`, { defaultValue: conn.status })}
+                    <ConnectionState tone={connectionTone(displayStatus)}>
+                      {t(`sync.connectionStatus.${displayStatus}`, { defaultValue: displayStatus })}
                     </ConnectionState>
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
-                    {conn.status === 'FAILED' && (
+                    {isNoAccounts && (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        className="h-8 px-3 pointer-coarse:h-10"
+                        onClick={() => handleReconnect(conn.id)}
+                        disabled={isReconnecting}
+                      >
+                        {isReconnecting ? <Loader2 className="animate-spin" /> : <ExternalLink />}
+                        {t('sync.banks.reconnect')}
+                      </Button>
+                    )}
+                    {conn.status === 'FAILED' && !isNoAccounts && (
                       <>
                         <Button
                           size="icon-sm"
@@ -263,6 +309,11 @@ export function BankSyncTab({ onOpenWiseJars }: BankSyncTabProps = {}) {
                     </Button>
                   </div>
                 </div>
+                {isNoAccounts && (
+                  <p role="alert" className="mt-2 ml-11 text-xs text-pretty text-foreground">
+                    {t('sync.banks.noAccountsError')}
+                  </p>
+                )}
                 {WISE_INSTITUTION.test(conn.institutionName) && <div className="mt-2 pl-11"><WiseJarsHint onOpenWiseJars={openWiseJars} /></div>}
               </div>
             )

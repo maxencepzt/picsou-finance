@@ -67,7 +67,9 @@ export function RevolutTab() {
   }
 
   function handleForget() {
-    forgetMutation.mutate()
+    setErrorMsg(null)
+    setJustSynced(false)
+    forgetMutation.mutate(undefined, { onError: (err: unknown) => setErrorMsg(formatApiError(err, t)) })
   }
 
   if (statusLoading) return <PanelLoading />

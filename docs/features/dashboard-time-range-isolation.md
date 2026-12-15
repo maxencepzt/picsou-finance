@@ -1,21 +1,32 @@
 # Feature: Dashboard Time Range Isolation
 
-> Last updated: 2026-11-12
+> Last updated: 2026-12-13
 
 ## Context
 
-The Dashboard displays net worth history, account distribution, and goals. The time range selector (1D, 7D, 1M, etc.) controls both the chart data and the net worth trend displayed in the hero card. The `range` state lives in `DashboardPage` and is passed to `NetWorthChart` as a prop.
+The Dashboard displays net worth history, account distribution, and goals. The time range selector (24H, 7D, 1M, 3M, YTD, 1Y, ALL) controls both the chart data and the PnL displayed in the hero card. The `range` state lives in `DashboardPage` and is passed to `NetWorthChart` as a prop.
 
 ## How it works
 
-The dashboard fetches all data once via `useDashboard()` (no range parameter). The backend always returns 12 months of net worth history. `NetWorthChart` filters this data client-side based on the selected range.
+The dashboard fetches its payload once via `useDashboard()` (no range parameter). The backend returns 12 months of top-level net-worth history (`netWorthHistory`, `split=false`).
+
+Both the dashboard and `/api/history` walk the snapshot dates in order. Each account keeps
+its latest weighted balance and invested amount until the next observation. Only insurer
+contracts can carry a statement in from before the window. A single contract uses a direct
+date lookup. Several contracts share one query for their latest statements.
+Those statements add no dates to the chart. Live valuations replace any point for today.
+
+- In the default **net worth** mode for `7D`, `1M`, `3M`, `YTD`, and `1Y`, `DashboardPage` passes `data.netWorthHistory` directly to `NetWorthChart` (which filters it client-side) and disables the separate `useHistory` query — eliminating a redundant `/api/history` round-trip on initial load and making range switches instant without unmounting the page.
+- `useHistory` is only enabled when the chart needs data outside that 12-month net-worth window: `ALL` (1200 months), or a filtered wealth mode (`gross` / `financial`). Both `useHistory` and `usePnl` preserve previous data across range changes for the same account set (`placeholderData`) so switching ranges never flashes a skeleton or bleeds another account's values.
+- In `24H` mode, `useNetWorthIntraday` drives the chart and `useHistory` stays disabled.
+- `RealEstateSummaryCard` is gated to members who have at least one visible `REAL_ESTATE` or `SCPI` account, and `usePortfolio` reuses the shared `['accounts']` TanStack Query cache via `fetchQuery` instead of firing a duplicate `GET /api/accounts`.
 
 ### Key files
 
 - `frontend/src/pages/dashboard/DashboardPage.tsx` — Page layout, owns `range` state, calculates trend over selected period, passes `range`/`onRangeChange` to chart
 - `frontend/src/components/shared/NetWorthChart.tsx` — Chart with `range`/`onRangeChange` props, `filterByRange()` client-side filter
 - `frontend/src/components/shared/TimeRangeSelector.tsx` — Time range button controls (1D, 7D, 1M, 3M, YTD, 1Y, ALL)
-- `backend/src/main/java/com/picsou/service/DashboardService.java` — `buildNetWorthHistory()` always fetches last 12 months
+- `backend-rs/src/accounts/dashboard.rs` — `buildNetWorthHistory()` always fetches last 12 months
 
 ### Flow
 
@@ -66,7 +77,7 @@ This replaces the previous approach that compared against an arbitrary second-to
 
 `DashboardData.netWorthHistory` items have an optional `invested` field. When present, the chart renders:
 - A dashed `invested` line alongside the `total` area
-- A gain/loss section in the tooltip (`total - invested`)
+- A signed, color-coded `pnl` row in the tooltip (green/red amount only, no visible "Gain / Loss" label, with a screen-reader-only `dashboard.portfolioPerformance` label)
 - A custom legend with solid (total) and dashed (invested) indicators
 
 When `invested` is absent or undefined, the chart and tooltip show only the `total` line. The `NetWorthTooltip` component uses a `hasInvested` flag to conditionally render invested-related sections.
@@ -92,7 +103,7 @@ from growing when the user switches between "Distribution" and "Allocation".
 
 ## Gotchas / Pitfalls
 
-- **Backend always returns 12 months**: `DashboardService.buildNetWorthHistory()` hardcodes `LocalDate.now().minusMonths(12)`. Ranges like `'ALL'` will only show 12 months unless the backend is updated.
+- **Backend always returns 12 months on `/api/dashboard`**: `DashboardService.buildNetWorthHistory()` returns 12 months by default. `'ALL'` switches to `/api/history` with `months=1200`, and `gross`/`financial` wealth modes query `/api/history` for their filtered account set.
 
 - **`filterByRange()` uses `new Date()` at filter time**: The cutoff date is computed on each range change relative to "now". If the page stays open across midnight, the filtered window shifts accordingly.
 
@@ -105,7 +116,7 @@ from growing when the user switches between "Distribution" and "Allocation".
 
 ## Tests
 
-No dedicated test files. Manual verification:
+Covered by `frontend/src/pages/dashboard/DashboardPage.test.tsx` (range isolation, `netWorthHistory` reuse, `RealEstateSummaryCard` gating) and `frontend/src/features/accounts/hooks.test.tsx` (`usePortfolio` cache deduplication, `useHistory`/`usePnl` range-only `placeholderData`). Manual verification:
 
 1. Open Dashboard
 2. Click range buttons in the chart → only chart data changes, hero/distribution/goals stay static

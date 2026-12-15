@@ -12,8 +12,9 @@ import { useMemberProfile } from '@/features/profile/hooks'
 import { useCashflow } from '@/features/budget/hooks'
 import { PyramidSection } from './PyramidSection'
 import { ProjectionSection } from './ProjectionSection'
-import { AllocationTargetsModal } from './AllocationTargetsModal'
+import { AllocationTargetsModal, type AllocationTargetsFocusField } from './AllocationTargetsModal'
 import { FinancialIndependenceCard, FinancialIndependenceSimulator } from './FinancialIndependence'
+import { SimulationSection } from './SimulationSection'
 import { DEFAULT_EXPENSES, currentPace, financialAssets, type FiBaseline } from './fi-math'
 
 export function AnalysisPage() {
@@ -24,8 +25,26 @@ export function AnalysisPage() {
   const profile = useMemberProfile()
   const cashflow = useCashflow('CYCLE')
   const [editing, setEditing] = useState(false)
+  const [targetsInitialFocus, setTargetsInitialFocus] = useState<
+    AllocationTargetsFocusField | undefined
+  >(undefined)
 
-  const hasWealth = (pyramid.data?.totalAssetsEur ?? 0) !== 0
+  function openTargets(initialFocus?: AllocationTargetsFocusField) {
+    setTargetsInitialFocus(initialFocus)
+    setEditing(true)
+  }
+
+  function handleTargetsOpenChange(open: boolean) {
+    setEditing(open)
+    if (!open) setTargetsInitialFocus(undefined)
+  }
+
+  // Net of the mortgage, the total can be zero while a shock still moves the assets behind it.
+  const hasWealth = pyramid.data != null && (
+    pyramid.data.totalAssetsEur !== 0 ||
+    pyramid.data.safetyNet.valueEur + pyramid.data.safetyNet.dailyCashEur !== 0 ||
+    pyramid.data.tiers.some((tier) => tier.accounts.some((line) => line.valueEur !== 0))
+  )
 
   // Waits for every input: a simulation drawn from a half-loaded profile would print a duration,
   // then switch to an age a moment later.
@@ -47,7 +66,7 @@ export function AnalysisPage() {
       <PageHeader
         title={t('analysis.title')}
         actions={
-          <Button variant="outline" onClick={() => setEditing(true)} disabled={!targets.data}>
+          <Button variant="outline" onClick={() => openTargets()} disabled={!targets.data}>
             <SlidersHorizontal className="size-4" aria-hidden="true" />
             {t('analysis.editTargets')}
           </Button>
@@ -79,19 +98,27 @@ export function AnalysisPage() {
 
       {pyramid.data && hasWealth && (
         <div className="flex flex-col gap-4">
-          <PyramidSection pyramid={pyramid.data} />
+          <PyramidSection
+            pyramid={pyramid.data}
+            onConfigureExpenses={targets.data ? () => openTargets('expenses') : undefined}
+          />
           <div className="flex flex-wrap gap-4">
             <ProjectionSection className="flex-[8_1_34rem]" />
             {baseline && <FinancialIndependenceCard baseline={baseline} className="flex-[4_1_18rem]" />}
           </div>
           {baseline && <FinancialIndependenceSimulator baseline={baseline} />}
+          <SimulationSection
+            pyramid={pyramid.data}
+            onConfigureExpenses={targets.data ? () => openTargets('expenses') : undefined}
+          />
         </div>
       )}
 
       <AllocationTargetsModal
         open={editing}
-        onOpenChange={setEditing}
+        onOpenChange={handleTargetsOpenChange}
         targets={targets.data}
+        initialFocus={targetsInitialFocus}
       />
     </div>
   )

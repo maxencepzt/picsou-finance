@@ -1,6 +1,6 @@
 # Feature: Goal Calendar — Grid View (donuts)
 
-> Last updated: 2026-11-03 (theme tokens for the rings and dots, translated captions, view tabs named on phones)
+> Last updated: 2026-12-02 (full month names, localized objective label, WCAG AA destructive text, 0% ring cap fix, container-driven calendar & timeline views)
 
 ## Context
 
@@ -21,10 +21,10 @@ The "Grid" view of `GoalCalendarPage` displays past months as interactive donut 
 
 **`ProgressRing`** — 80px SVG, stroke 9px, rotated -90° so the arc starts at the top:
 - Background track: `var(--muted)`, stroke 9px
-- Base arc: `min(pct, 1) × circumference`, `stroke-linecap="butt"` on overflow, `"round"` otherwise
+- Base arc: `min(pct, 1) × circumference`, `stroke-linecap="butt"` on overflow or `0%` (prevents a stray rounded dot at 12 o'clock when `baseFilled === 0`), `"round"` otherwise
 - Bonus arc (overflow > 100%): color `var(--gain)` (`COLORS.overshoot`), same stroke width as the track so it never spills over the ring, `min(pct−1, 1) × circumference`, `stroke-linecap="round"` except when full circle → `"butt"` (avoids bump at junction)
 
-**`getProgressColor`** — returns `color` (arc), `textColor` (inner text), `pct` (raw ratio):
+**`getProgressColor`** — returns `color` (arc/bar), `textColor` (percentage ink), `pct` (raw ratio), `label` (`string | null`):
 
 | Condition | Arc color | Percent text |
 |-----------|-----------|--------------|
@@ -33,7 +33,9 @@ The "Grid" view of `GoalCalendarPage` displays past months as interactive donut 
 | 60% ≤ ratio < 100% | `var(--warning)` | warning |
 | ratio ≥ 100% | `var(--primary)` (the app's progress blue) | `var(--gain)`, signed (`+8 %`) |
 
-**Amounts** — every ring amount and objective goes through `money.amount(value, 'EUR', { maximumFractionDigits: 0 })`: whole euros (`985 €`, `1 373 €`), masked in privacy mode. One unit for the whole grid, so a row never mixes `984,72 €` with `1 k €`, and the objective matches the header's `1 373,33 €` to the euro. Measured in Geist at 12px bold, `123 456 €` is 62px wide, exactly the clear inside of the ring; a seven-figure month (`1 234 567 €`, 72px) runs 5px into the 9px stroke on each side. Accepted: a single month of a million euros is outside what this calendar is for, and neither fix is worth it (a compact `M` unit would mix units within a row, and dropping to the 11px floor only buys 8px, still 2px too wide).
+When `objective === 0`, non-negative savings count as achieved (`ratio = 1`), while negative savings stay unachieved (`ratio = 0`).
+
+**Amounts** — every ring amount and objective goes through `money.amount(value, 'EUR', { maximumFractionDigits: 0 })`: whole euros (`985 €`, `1 373 €`), masked in privacy mode. One unit for the whole grid, so a row never mixes `984,72 €` with `1 k €`, and the objective matches the header's `1 373,33 €` to the euro.
 
 **`YearGridView`** — one `<Card>` per year, a wrapping `grid grid-cols-[repeat(auto-fill,minmax(6rem,1fr))] gap-3`: six months per row in the desktop column (≈ 680px), three on a 390px phone. No horizontal scroll. Each month is a `<button>` with:
 1. Month label (11px uppercase)
@@ -60,7 +62,7 @@ A legend below the cards shows two 16px `ProgressRing`s: `goals.legendProgress` 
 
 ### Selection state
 
-- Selected: `border-primary bg-accent`
+- Selected: `border-primary bg-primary/5`
 - Unselected: `border-border hover:bg-accent/50`
 
 ### Page layout — edit panel placement (responsive)

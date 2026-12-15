@@ -1,5 +1,5 @@
-import '@testing-library/jest-dom'
-import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest'
+import '@testing-library/jest-dom/vitest'
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { AddTransactionModal } from './AddTransactionModal'
 
@@ -15,14 +15,16 @@ beforeAll(() => {
   })
 })
 
-vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({ data: undefined }),
-}))
-
 type CatalogueQuery = { data: unknown; isError?: boolean; refetch?: () => unknown }
 const usePreciousMetals = vi.fn<(enabled: boolean) => CatalogueQuery>(() => ({ data: undefined }))
+const useHoldingsWithLivePrices = vi.fn<(id: number, enabled?: boolean) => { data: unknown }>(() => ({ data: undefined }))
+const useCategories = vi.fn(() => ({ data: undefined }))
 vi.mock('@/features/accounts/hooks', () => ({
+  useHoldingsWithLivePrices: (id: number, enabled?: boolean) => useHoldingsWithLivePrices(id, enabled),
   usePreciousMetals: (enabled: boolean) => usePreciousMetals(enabled),
+}))
+vi.mock('@/features/budget/hooks', () => ({
+  useCategories: () => useCategories(),
 }))
 
 vi.mock('react-i18next', () => ({
@@ -68,6 +70,14 @@ describe('AddTransactionModal fees', () => {
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
       txType: 'SELL', ticker: 'AAPL', description: 'AAPL', amount: 995, fees: 5,
     }))
+  })
+
+  it('uses shared live-priced holdings and budget categories hooks instead of conflicting inline queries', () => {
+    useHoldingsWithLivePrices.mockClear()
+    useCategories.mockClear()
+    render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={9} accountType="PEA" onSubmit={vi.fn()} />)
+    expect(useHoldingsWithLivePrices).toHaveBeenCalledWith(9, true)
+    expect(useCategories).toHaveBeenCalled()
   })
 })
 
@@ -174,5 +184,115 @@ describe('AddTransactionModal precious metals', () => {
     expect(usePreciousMetals).toHaveBeenCalledWith(false)
     expect(screen.getByPlaceholderText('accounts.tickerOrIsinPlaceholder')).toBeInTheDocument()
     expect(screen.queryByLabelText('accounts.preciousMetalProduct')).not.toBeInTheDocument()
+  })
+})
+
+describe('AddTransactionModal account type forms', () => {
+  it.each(['PER', 'ASSURANCE_VIE'] as const)(
+    'shows the buy/sell form and submits a BUY payload on %s accounts',
+    async (accountType) => {
+      const onSubmit = vi.fn().mockResolvedValue(undefined)
+      render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={5} accountType={accountType} onSubmit={onSubmit} />)
+
+      expect(screen.getByRole('button', { name: 'accounts.buy' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'accounts.sell' })).toBeInTheDocument()
+      expect(screen.getByText('accounts.tickerOrIsin')).toBeInTheDocument()
+      expect(screen.getByText('holdings.quantity')).toBeInTheDocument()
+      expect(screen.getByText('holdings.unitPrice')).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: '+ accounts.deposit' })).not.toBeInTheDocument()
+
+      fireEvent.change(screen.getByPlaceholderText('accounts.tickerOrIsinPlaceholder'), { target: { value: 'FR0010315770' } })
+      const numeric = document.querySelectorAll('input[inputmode="decimal"]')
+      fireEvent.change(numeric[0], { target: { value: '4' } })
+      fireEvent.change(numeric[1], { target: { value: '125' } })
+      fireEvent.click(screen.getByRole('button', { name: 'common.create' }))
+
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+      expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+        txType: 'BUY',
+        ticker: 'FR0010315770',
+        description: 'FR0010315770',
+        quantity: 4,
+        pricePerUnit: 125,
+        amount: -500,
+      }))
+    },
+  )
+
+  it.each(['EMPLOYEE_SAVINGS', 'CHECKING'] as const)(
+    'keeps the cash form on %s accounts',
+    (accountType) => {
+      render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={5} accountType={accountType} onSubmit={vi.fn()} />)
+
+      expect(screen.getByRole('button', { name: '+ accounts.deposit' })).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: '− accounts.withdrawal' })).toBeInTheDocument()
+      expect(screen.getByText('accounts.description')).toBeInTheDocument()
+      expect(screen.getByText('accounts.amount')).toBeInTheDocument()
+      expect(screen.queryByPlaceholderText('accounts.tickerOrIsinPlaceholder')).not.toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'accounts.buy' })).not.toBeInTheDocument()
+    },
+  )
+
+  it('edits a deposit already recorded on a PER account with the cash form', async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined)
+    render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={5} accountType="PER" onSubmit={onSubmit}
+      initialValues={{ id: 1, date: '2026-10-01', description: 'Versement', amount: 200, txType: 'DEPOSIT' }} />)
+
+    expect(screen.getByRole('button', { name: '+ accounts.deposit' })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'accounts.buy' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      txType: 'DEPOSIT',
+      description: 'Versement',
+      amount: 200,
+    }))
+  })
+
+  it.each(['DIVIDEND', 'FEE'] as const)(
+    'opens the cash form to edit a %s line on a PER account',
+    (txType) => {
+      render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={5} accountType="PER" onSubmit={vi.fn()}
+        initialValues={{ id: 1, date: '2026-10-01', description: 'Ligne', amount: 12, txType }} />)
+
+      expect(screen.getByRole('button', { name: '+ accounts.deposit' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'accounts.buy' })).not.toBeInTheDocument()
+    },
+  )
+})
+
+describe('AddTransactionModal default local date', () => {
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllEnvs()
+  })
+
+  it.each([
+    ['Europe/Paris', '2026-06-14T22:30:00Z', '2026-06-15'],
+    ['America/New_York', '2026-06-15T02:30:00Z', '2026-06-14'],
+  ])('defaults a new transaction to the local calendar date in %s', async (tz, instant, expectedDate) => {
+    vi.stubEnv('TZ', tz)
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(instant))
+
+    const onSubmit = vi.fn().mockResolvedValue(undefined)
+    render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={2} accountType="PEA" onSubmit={onSubmit} />)
+
+    fillInvestment({ qty: '1', price: '100', fees: '0' })
+    fireEvent.click(screen.getByRole('button', { name: 'common.create' }))
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce())
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ date: expectedDate }))
+  })
+
+  it('localizes the cash category label and default option instead of hardcoding French', () => {
+    render(<AddTransactionModal open onOpenChange={vi.fn()} accountId={1} accountType="CHECKING" onSubmit={vi.fn()} />)
+
+    expect(screen.getByText('budget.recurring.category')).toBeInTheDocument()
+    expect(screen.getByText('(common.optional)')).toBeInTheDocument()
+    expect(screen.getAllByText('budget.recurring.noCategory').length).toBeGreaterThan(0)
+    expect(screen.queryByText(/Sans catégorie/)).not.toBeInTheDocument()
   })
 })

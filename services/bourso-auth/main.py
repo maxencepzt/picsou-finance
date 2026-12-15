@@ -38,7 +38,7 @@ from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 from fastapi import HTTPException
-from picsou_sidecar import PendingStore, configure_logging, create_app, otp_field_detail
+from picsou_sidecar import PendingStore, configure_logging, create_app, otp_field_detail, upstream_unavailable
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from accounts_parser import (
@@ -179,6 +179,27 @@ class AccountPayload(BaseModel):
     transactionWarning: Literal["TRANSACTIONS_UNAVAILABLE", "TRANSACTIONS_INCOMPLETE"] | None = None
     # A type-level assertion that a partial read can never be serialised.
     snapshotComplete: Literal[True]
+
+
+class SkippedAccount(BaseModel):
+    """An account the dashboard lists that this sync neither imports nor refreshes.
+
+    A kind and a fixed code, never an amount or a label; only a PER carries its id,
+    so the backend can name the account it keeps stale.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["PER_UNREADABLE", "THIRD_PARTY"]
+    reason: str = Field(pattern=r"^[A-Z_]{1,32}$")
+    externalId: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class AccountsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    accounts: list[AccountPayload]
+    skipped: list[SkippedAccount]
 
 
 class InitiateResponse(BaseModel):
@@ -367,7 +388,11 @@ async def _login(client: httpx.AsyncClient, customer_id: str, password: str) -> 
 
 
 async def _home(client: httpx.AsyncClient) -> str:
-    return (await client.get("/", follow_redirects=True)).text
+    response = await client.get("/", follow_redirects=True)
+    # An outage page lacks the signed-in marker too. It must not trigger a new login.
+    if response.status_code in (408, 429) or response.status_code >= 500:
+        raise upstream_unavailable(response.status_code, has_retry_after="retry-after" in response.headers)
+    return response.text
 
 
 def is_fraud_education_page(home: str) -> bool:
@@ -504,7 +529,7 @@ async def _fetch_trading_account(
             response.status_code,
         )
         if response.status_code == 429 or response.status_code >= 500:
-            raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
+            raise upstream_unavailable(response.status_code, has_retry_after="retry-after" in response.headers)
         raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
     try:
         payload = response.json()
@@ -531,7 +556,7 @@ async def _positions_page(client: httpx.AsyncClient, account_href: str, kind: st
     if response.status_code != 200:
         log.warning("BoursoBank %s page failed (HTTP %s)", kind, response.status_code)
         if response.status_code == 429 or response.status_code >= 500:
-            raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
+            raise upstream_unavailable(response.status_code, has_retry_after="retry-after" in response.headers)
     return response
 
 
@@ -547,8 +572,10 @@ async def _fetch_life_insurance(client: httpx.AsyncClient, account_href: str) ->
     return parse_life_insurance(response.text)
 
 
-async def _read_per(client: httpx.AsyncClient, account_id: str, account_href: str) -> dict[str, Any] | None:
-    """Read a PER from its positions page, or None when the page cannot be read.
+async def _read_per(
+    client: httpx.AsyncClient, account_id: str, account_href: str
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Read a PER from its positions page, or (None, reason) when the page cannot be read.
 
     A PER has no trading-board summary either (#351). Its layout rests on few live
     runs, so an unreadable page -- unexpected status, shape or reconciliation -- skips
@@ -565,12 +592,12 @@ async def _read_per(client: httpx.AsyncClient, account_id: str, account_href: st
     except AccountsFormatError as exc:
         # The message carries the failing check, never an amount.
         log.warning("BoursoBank: PER %s… unreadable, skipped (%s: %s)", account_id[:8], exc.code, exc)
-        return None
+        return None, exc.code
     except ArithmeticError:
         # An amount out of Decimal's range (e.g. "1E30" in a merge): unreadable too.
         log.warning("BoursoBank: PER %s… unreadable, skipped (amount out of range)", account_id[:8])
-        return None
-    return plan
+        return None, "INVALID_DATA"
+    return plan, None
 
 
 def redirects_to_identity_selector(response: httpx.Response) -> bool:
@@ -704,22 +731,35 @@ async def _fetch_operations(
     return collected, True
 
 
+_ACCOUNT_CARD_ID_RE = re.compile(r"/compte/(?:[^/]+/)*(?P<id>[a-f0-9]{32})/?$")
+
+
 async def _fetch_iban(client: httpx.AsyncClient, account_href: str) -> str | None:
     account_url = _same_origin_url(account_href, BASE_URL)
-    rib_url = _same_origin_url(urljoin(account_url.rstrip("/") + "/", "rib"), account_url)
+    match = _ACCOUNT_CARD_ID_RE.search(urlsplit(account_url).path)
+    if not match:
+        raise ValueError("Expected an account card URL")
+    # The RIB page answers on the untyped /compte/<id>/rib only: the card's
+    # /compte/cav/<id>/rib form, which /mouvements accepts, answers 404 (#772).
+    rib_url = _same_origin_url(f"/compte/{match.group('id')}/rib", account_url)
     response = await client.get(rib_url, follow_redirects=False)
     response.raise_for_status()
     return parse_iban_page(response.text)
 
 
-async def _read_history(client: httpx.AsyncClient, entry: dict[str, Any], href: str) -> None:
+async def _read_history(
+    client: httpx.AsyncClient, entry: dict[str, Any], href: str, *, today: date | None = None
+) -> None:
     try:
         entry["iban"] = await _fetch_iban(client, href)
     except (httpx.HTTPError, ValueError):
         # IBAN is optional matching metadata, not a balance dependency.
         pass
+    if entry["iban"] is None:
+        # Fixed code only: the URL and the page carry the account id and the IBAN.
+        log.warning("BoursoBank IBAN: IBAN_UNAVAILABLE")
     try:
-        entry["transactions"], truncated = await _fetch_operations(client, href)
+        entry["transactions"], truncated = await _fetch_operations(client, href, today=today)
         if truncated:
             entry["transactionWarning"] = "TRANSACTIONS_INCOMPLETE"
             log.warning("BoursoBank transaction history: TRANSACTIONS_INCOMPLETE")
@@ -730,7 +770,15 @@ async def _read_history(client: httpx.AsyncClient, entry: dict[str, Any], href: 
         log.warning("BoursoBank transaction history: TRANSACTIONS_UNAVAILABLE")
 
 
-async def _collect_accounts(client: httpx.AsyncClient) -> list[AccountPayload]:
+async def _collect_accounts(
+    client: httpx.AsyncClient,
+    *,
+    today: date | None = None,
+    skipped: list[SkippedAccount] | None = None,
+) -> list[AccountPayload]:
+    """The accounts to sync; what the dashboard lists but this sync leaves out goes to `skipped`."""
+    if skipped is None:
+        skipped = []
     loop = asyncio.get_running_loop()
     deadline = loop.time() + ACCOUNTS_HISTORY_DEADLINE_SECONDS
     home = await _home(client)
@@ -749,6 +797,7 @@ async def _collect_accounts(client: httpx.AsyncClient) -> list[AccountPayload]:
         log.info(
             "BoursoBank: skipped %d aggregated third-party account(s) -- out of scope", third_party
         )
+    skipped.extend(SkippedAccount(kind="THIRD_PARTY", reason="OUT_OF_SCOPE") for _ in range(third_party))
 
     payloads: list[dict[str, Any]] = []
     history_pending: list[tuple[dict[str, Any], str]] = []
@@ -774,9 +823,12 @@ async def _collect_accounts(client: httpx.AsyncClient) -> list[AccountPayload]:
             entry["valuationLineCount"] = contract["valuationLineCount"]
             guard_symbol_collisions(entry["positions"])
         elif account["type"] == "PER":
-            plan = await _read_per(client, account["id"], account["href"])
+            plan, reason = await _read_per(client, account["id"], account["href"])
             if plan is None:
                 unreadable_per += 1
+                skipped.append(
+                    SkippedAccount(kind="PER_UNREADABLE", reason=reason, externalId=entry["externalId"])
+                )
                 continue
             entry["balanceEur"] = plan["totalEur"]
             entry["cashBalance"] = plan["cashEur"]
@@ -791,8 +843,8 @@ async def _collect_accounts(client: httpx.AsyncClient) -> list[AccountPayload]:
             entry["positions"] = summary["positions"]
             guard_symbol_collisions(entry["positions"])
         else:
-            # Current accounts and every livret share the card's /mouvements
-            # history and /rib page; keying this on the section rather than a
+            # Current accounts and every livret have a /mouvements history and a
+            # RIB page; keying this on the section rather than a
             # list of types keeps a new passbook kind from silently losing them.
             history_pending.append((entry, account["href"]))
         payloads.append(entry)
@@ -806,15 +858,19 @@ async def _collect_accounts(client: httpx.AsyncClient) -> list[AccountPayload]:
     # read began, however long the first pass took. Sequential on purpose, the
     # requests share one session and BoursoBank sees one browser.
     unread = 0
+    deadline_reached = False
     for entry, href in history_pending:
-        # An account past the deadline gets no upstream request at all.
-        if loop.time() < deadline:
+        # An account past the deadline gets no upstream request at all. Latch
+        # expiry instead of re-checking the clock: asyncio can fire timeout_at
+        # up to one clock-resolution tick before loop.time() reaches deadline.
+        if not deadline_reached and loop.time() < deadline:
             try:
                 async with asyncio.timeout_at(deadline):
-                    await _read_history(client, entry, href)
+                    await _read_history(client, entry, href, today=today)
                 continue
             except TimeoutError:
                 pass
+        deadline_reached = True
         entry["transactionWarning"] = "TRANSACTIONS_UNAVAILABLE"
         unread += 1
     if unread:
@@ -923,15 +979,17 @@ async def complete(req: CompleteRequest) -> dict:
         await _dispose_pending_state(state)
 
 
-@app.post("/accounts", response_model=list[AccountPayload])
-async def accounts(req: AccountsRequest) -> list[AccountPayload]:
+@app.post("/accounts", response_model=AccountsResponse)
+async def accounts(req: AccountsRequest) -> AccountsResponse:
     client = _new_client()
     try:
         # Inside the try, not before it: a malformed session raises, and a
         # client created outside would never reach the `finally` that closes it
         # -- one leaked connection pool per bad request.
         restore_cookies(client, req.sessionState)
-        return await _collect_accounts(client)
+        skipped: list[SkippedAccount] = []
+        collected = await _collect_accounts(client, skipped=skipped)
+        return AccountsResponse(accounts=collected, skipped=skipped)
     except AccountsFormatError as exc:
         log.warning("BoursoBank accounts payload rejected (code=%s): %s", exc.code, exc)
         raise HTTPException(status_code=502, detail=exc.code) from exc
@@ -942,7 +1000,7 @@ async def accounts(req: AccountsRequest) -> list[AccountPayload]:
         raise
     except httpx.HTTPError as exc:
         log.warning("BoursoBank accounts fetch failed", exc_info=True)
-        raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE") from exc
+        raise upstream_unavailable(exc) from exc
     except Exception as exc:
         log.exception("Unexpected BoursoBank accounts failure")
         raise HTTPException(status_code=500, detail="INTERNAL_ERROR") from exc

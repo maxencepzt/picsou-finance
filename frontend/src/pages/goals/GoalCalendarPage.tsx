@@ -15,6 +15,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { Separator } from '@/components/ui/separator'
 import { ArrowLeft, Calendar, LayoutGrid, Clock, Loader2, Plus, X } from 'lucide-react'
 import { formatPercent, localeFromLanguage, parseAmount } from '@/lib/utils'
+import { extractErrorMessage } from '@/lib/errors'
 import { useMoney } from '@/hooks/use-money'
 import type { GoalMonthEntry } from '@/types/api'
 import { StatusDot } from './Stat'
@@ -111,12 +112,13 @@ function ProgressRing({ pct, color, size = 80, stroke = 9 }: {
   )
 }
 
-function getProgressColor(entry: GoalMonthEntry, isPast: boolean): { color: string; pct: number; label: string; textColor: string } {
+function getProgressColor(entry: GoalMonthEntry, isPast: boolean, locale?: string): { color: string; pct: number; label: string; textColor: string } {
   if (!isPast) return { color: COLORS.muted, pct: 0, label: '···', textColor: COLORS.mutedFg }
   if (entry.effective == null) return { color: COLORS.muted, pct: 0, label: '–', textColor: COLORS.mutedFg }
   const obj = entry.objective ?? 0
-  const ratio = obj > 0 ? entry.effective / obj : 1
-  const label = formatPercent(ratio * 100, { fractionDigits: 0 })
+  // No objective: a withdrawal still misses it, only a non-negative month meets it.
+  const ratio = obj > 0 ? entry.effective / obj : (entry.effective >= 0 ? 1 : 0)
+  const label = formatPercent(ratio * 100, { fractionDigits: 0 }, locale)
   if (ratio >= 1) return { color: COLORS.success, pct: ratio, label, textColor: COLORS.overshoot }
   if (ratio >= 0.6) return { color: COLORS.warning, pct: ratio, label, textColor: COLORS.warning }
   return { color: COLORS.destructive, pct: ratio, label, textColor: COLORS.destructive }
@@ -136,7 +138,7 @@ function YearGridView({ months, selectedYm, onSelect, onAddPreviousMonth, isAddi
   const locale = localeFromLanguage(i18n.resolvedLanguage ?? i18n.language)
   // Whole euros everywhere in the grid: one unit for every ring and objective, and the
   // widest realistic monthly amount ("12 345 €") still fits inside the 80px ring.
-  const wholeEuros = (value: number) => money.amount(value, 'EUR', { maximumFractionDigits: 0 })
+  const wholeEuros = (value: number) => money.amount(value, undefined, { maximumFractionDigits: 0 })
   const years = useMemo(() => groupByYear((months ?? []).filter(e => isPastOrCurrent(e.yearMonth))), [months])
   const earliestYear = years[0]?.year
   const currentYm = currentYearMonth()
@@ -177,7 +179,7 @@ function YearGridView({ months, selectedYm, onSelect, onAddPreviousMonth, isAddi
                 const isCurrent = entry.yearMonth === currentYm
                 const hasOverride = entry.override != null
                 const hasManual = entry.manualActual != null
-                const { color, pct, textColor } = getProgressColor(entry, true)
+                const { color, pct, textColor } = getProgressColor(entry, true, locale)
                 const effectiveText = entry.effective != null ? wholeEuros(entry.effective) : null
                 const percentLabel = effectiveText != null
                   ? (pct > 1
@@ -334,7 +336,7 @@ function CalendarGridView({ months, selectedYm, onSelect }: {
               {entries.map(entry => {
                 const isSelected = selectedYm === entry.yearMonth
                 const isPast = isPastOrCurrent(entry.yearMonth)
-                const { pct, label, textColor } = getProgressColor(entry, isPast)
+                const { pct, label, textColor } = getProgressColor(entry, isPast, locale)
 
                 return (
                   <button
@@ -394,7 +396,16 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
   const [overrideValue, setOverrideValue] = useState(entry.override?.toString() ?? '')
   const [manualValue, setManualValue] = useState(entry.manualActual?.toString() ?? '')
 
+  const [overrideValidationError, setOverrideValidationError] = useState<string | null>(null)
+  const [manualValidationError, setManualValidationError] = useState<string | null>(null)
+
   const busy = setOverride.isPending || deleteOverride.isPending || setManual.isPending || deleteManual.isPending
+  const overrideError = overrideValidationError
+    ?? (setOverride.error ? extractErrorMessage(setOverride.error, t('common.error')) : null)
+    ?? (deleteOverride.error ? extractErrorMessage(deleteOverride.error, t('common.error')) : null)
+  const manualError = manualValidationError
+    ?? (setManual.error ? extractErrorMessage(setManual.error, t('common.error')) : null)
+    ?? (deleteManual.error ? extractErrorMessage(deleteManual.error, t('common.error')) : null)
 
   return (
     <Card className={className}>
@@ -424,17 +435,34 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
             <div className="relative">
               <NumericInput
                 value={overrideValue}
-                onChange={e => setOverrideValue(e.target.value)}
+                onChange={e => {
+                  setOverrideValue(e.target.value)
+                  setOverrideValidationError(null)
+                  if (!busy) {
+                    setOverride.reset?.()
+                    deleteOverride.reset?.()
+                  }
+                }}
                 placeholder={money.quantity(entry.objective)}
                 className="pr-8"
               />
               <span className="absolute right-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground pointer-events-none">€</span>
             </div>
+            {overrideError && (
+              <p role="alert" className="text-sm text-destructive">{overrideError}</p>
+            )}
             <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => setOverrideValue(String(entry.objective))}
+                onClick={() => {
+                  setOverrideValue(String(entry.objective))
+                  setOverrideValidationError(null)
+                  if (!busy) {
+                    setOverride.reset?.()
+                    deleteOverride.reset?.()
+                  }
+                }}
               >
                 {t('goals.calculatedObjective')}
               </Button>
@@ -443,7 +471,12 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
                 disabled={busy}
                 onClick={() => {
                   const amount = parseAmount(overrideValue)
-                  if (isNaN(amount) || amount < 0) return
+                  if (!Number.isFinite(amount) || amount < 0) {
+                    setOverrideValidationError(t('common.error'))
+                    return
+                  }
+                  setOverrideValidationError(null)
+                  deleteOverride.reset?.()
                   setOverride.mutate({ id: goalId, ym: entry.yearMonth, amount })
                 }}
               >
@@ -455,7 +488,11 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
                   variant="ghost"
                   size="sm"
                   disabled={busy}
-                  onClick={() => deleteOverride.mutate({ id: goalId, ym: entry.yearMonth })}
+                  onClick={() => {
+                    setOverrideValidationError(null)
+                    setOverride.reset?.()
+                    deleteOverride.mutate({ id: goalId, ym: entry.yearMonth })
+                  }}
                 >
                   {t('goals.resetOverride')}
                 </Button>
@@ -472,18 +509,35 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
             <div className="relative">
               <NumericInput
                 value={manualValue}
-                onChange={e => setManualValue(e.target.value)}
+                onChange={e => {
+                  setManualValue(e.target.value)
+                  setManualValidationError(null)
+                  if (!busy) {
+                    setManual.reset?.()
+                    deleteManual.reset?.()
+                  }
+                }}
                 placeholder={entry.actual != null ? money.quantity(entry.actual) : ''}
                 className="pr-8"
               />
               <span className="absolute right-3 top-1/2 -translate-y-1/2 text-sm text-muted-foreground pointer-events-none">€</span>
             </div>
+            {manualError && (
+              <p role="alert" className="text-sm text-destructive">{manualError}</p>
+            )}
             <div className="flex flex-wrap gap-2">
               {entry.actual != null && (
                 <Button
                   variant="outline"
                   size="sm"
-                  onClick={() => setManualValue(entry.actual!.toString())}
+                  onClick={() => {
+                    setManualValue(entry.actual!.toString())
+                    setManualValidationError(null)
+                    if (!busy) {
+                      setManual.reset?.()
+                      deleteManual.reset?.()
+                    }
+                  }}
                 >
                   {t('goals.fromAccounts')}
                 </Button>
@@ -493,7 +547,12 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
                 disabled={busy}
                 onClick={() => {
                   const amount = parseAmount(manualValue)
-                  if (isNaN(amount) || amount < 0) return
+                  if (!Number.isFinite(amount) || amount < 0) {
+                    setManualValidationError(t('common.error'))
+                    return
+                  }
+                  setManualValidationError(null)
+                  deleteManual.reset?.()
                   setManual.mutate({ id: goalId, ym: entry.yearMonth, amount })
                 }}
               >
@@ -505,7 +564,11 @@ function MonthDetailPanel({ goalId, entry, onClose, className }: {
                   variant="ghost"
                   size="sm"
                   disabled={busy}
-                  onClick={() => deleteManual.mutate({ id: goalId, ym: entry.yearMonth })}
+                  onClick={() => {
+                    setManualValidationError(null)
+                    setManual.reset?.()
+                    deleteManual.mutate({ id: goalId, ym: entry.yearMonth })
+                  }}
                 >
                   {t('goals.resetManual')}
                 </Button>
@@ -677,7 +740,7 @@ export function GoalCalendarPage() {
         {/* Desktop: sticky side panel (does not collapse → no layout shift) */}
         <div className="hidden lg:block lg:sticky lg:top-4">
           {selectedEntry ? (
-            <MonthDetailPanel goalId={goalId} entry={selectedEntry} onClose={() => setSelectedYm(null)} />
+            <MonthDetailPanel key={selectedEntry.yearMonth} goalId={goalId} entry={selectedEntry} onClose={() => setSelectedYm(null)} />
           ) : (
             <Card className="items-center justify-center px-6 py-8">
               <p className="text-center text-sm text-pretty text-muted-foreground">{t('goals.clickMonthHint')}</p>
@@ -702,6 +765,7 @@ export function GoalCalendarPage() {
           </SheetHeader>
           {selectedEntry && (
             <MonthDetailPanel
+              key={selectedEntry.yearMonth}
               goalId={goalId}
               entry={selectedEntry}
               onClose={() => setSelectedYm(null)}

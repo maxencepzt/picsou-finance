@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { RefreshCw, KeyRound, Hash, Loader2 } from 'lucide-react'
 import { PanelDisconnect, PanelError, PanelField, PanelForm, PanelIntro, PanelLoading, PanelStatus } from '@/components/sync/ProviderPanel'
 import { PANEL_ACTION, PANEL_INPUT } from '@/components/sync/panel-styles'
+import { IbkrFlexGuide } from '@/components/sync/IbkrFlexGuide'
 import { useIbkrStatus, useConnectIbkr, useSyncIbkr, useDisconnectIbkr } from '@/features/sync/hooks'
 import { extractErrorMessage } from '@/lib/errors'
 import { formatTimeAgo } from '@/lib/utils'
@@ -138,6 +139,8 @@ export function IbkrPanel({ onConnected }: IbkrPanelProps = {}) {
           </PanelForm>
         </>
       )}
+
+      <IbkrFlexGuide />
     </div>
   )
 }

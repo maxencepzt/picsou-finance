@@ -22,6 +22,7 @@ import { READ_SCOPES, WRITE_SCOPES, scopeI18nKey } from '@/features/accessKeys/s
 import { keyStatus, type KeyStatus } from '@/features/accessKeys/status'
 import type { AccessKeyCreated } from '@/features/accessKeys/api'
 import { ROW_BUTTON, SettingsCard, StatusDot } from '../SettingRow'
+import { McpQuickConnect } from './McpQuickConnect'
 
 const STATUS_TONE: Record<KeyStatus, 'on' | 'warn' | 'off'> = { active: 'on', expired: 'warn', revoked: 'off' }
 const STATUS_LABEL: Record<KeyStatus, string> = {
@@ -96,26 +97,9 @@ export function AccessKeysSection() {
   const [created, setCreated] = useState<AccessKeyCreated | null>(null)
   const [secretCopied, setSecretCopied] = useState(false)
   const [endpointCopied, setEndpointCopied] = useState(false)
-  const [snippetCopied, setSnippetCopied] = useState(false)
   const [revokingId, setRevokingId] = useState<number | null>(null)
 
   const endpoint = `${window.location.origin}/mcp`
-  const snippet = useMemo(
-    () =>
-      JSON.stringify(
-        {
-          mcpServers: {
-            picsou: {
-              command: 'npx',
-              args: ['mcp-remote', endpoint, '--header', 'Authorization: Bearer psk_YOUR_KEY'],
-            },
-          },
-        },
-        null,
-        2,
-      ),
-    [endpoint],
-  )
 
   // Earliest selectable expiry is tomorrow, so a date picked at UTC-midnight is
   // always strictly in the future and passes the backend's @Future check.
@@ -245,15 +229,7 @@ export function AccessKeysSection() {
             </div>
           </div>
 
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[13px] font-medium text-muted-foreground">{t('accessKeys.connectSnippetLabel')}</p>
-              <CopyButton copied={snippetCopied} onClick={() => handleCopy(snippet, setSnippetCopied)} />
-            </div>
-            <pre className="overflow-x-auto rounded-lg bg-muted p-3 font-mono text-[13px] leading-relaxed text-foreground">
-              {snippet}
-            </pre>
-          </div>
+          <McpQuickConnect endpoint={endpoint} />
 
           <p className="flex items-start gap-2 text-[13px] text-warning">
             <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
@@ -286,6 +262,10 @@ export function AccessKeysSection() {
                       {secretCopied ? t('accessKeys.copied') : t('accessKeys.copy')}
                     </Button>
                   </div>
+                </div>
+                <div className="mt-4 space-y-2">
+                  <p className="text-sm font-semibold text-foreground">{t('accessKeys.connectQuickTitle')}</p>
+                  <McpQuickConnect endpoint={endpoint} token={created.secret} showTokenStatusHint />
                 </div>
               </div>
               <DialogFooter className="shrink-0 px-5 pb-5">

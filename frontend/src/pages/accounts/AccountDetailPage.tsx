@@ -9,7 +9,7 @@ import {
   useUpdateTransaction, useUpdateHolding, useDeleteHolding, useImportTRTransactions
 } from '@/features/accounts/hooks'
 import { euroFundLabelKey, hasSyncedEuroFund } from '@/features/accounts/euro-fund'
-import { useCategories, useCategorize } from '@/features/budget/hooks'
+import { useCategories, useCategorize, useMerchantLogoUrl } from '@/features/budget/hooks'
 import { useHistory } from '@/features/history/hooks'
 import { BalanceHistoryChart } from '@/components/shared/BalanceHistoryChart'
 import { NetWorthChart } from '@/components/shared/NetWorthChart'
@@ -22,6 +22,8 @@ import { ImportTransactionsModal } from '@/components/shared/ImportTransactionsM
 import { EditHoldingModal } from '@/components/shared/EditHoldingModal'
 import { MonthEndBalanceModal } from '@/components/shared/MonthEndBalanceModal'
 import { ExportAccountsModal } from '@/components/shared/ExportAccountsModal'
+import { ErrorState } from '@/components/shared/ErrorState'
+import { PinToDashboardButton } from '@/components/accounts/PinToDashboardButton'
 import { CurrencyDisplay } from '@/components/shared/CurrencyDisplay'
 import { Delta } from '@/components/shared/Delta'
 import { CeilingGauge } from '@/components/shared/CeilingRing'
@@ -35,7 +37,7 @@ import {
   useCreatePeerLoanFromTransaction,
   useOpenPeerLoans,
 } from '@/features/peer-loans/hooks'
-import { extractErrorMessage } from '@/lib/errors'
+import { extractErrorMessage, formatApiError } from '@/lib/errors'
 import { OwnershipEditor } from '@/components/property/OwnershipEditor'
 import { SavingsConfigSection } from '@/features/savings/SavingsConfigSection'
 import { useSavingsInterest, useSavingsSuggestions } from '@/features/savings/hooks'
@@ -50,8 +52,9 @@ import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { ArrowLeft, Calendar, Download, Pencil, Plus, TriangleAlert, Upload } from 'lucide-react'
-import { cn, FRESHNESS_TEXT_CLASS, formatLocalDate, formatNumber, formatPercent, formatTimeAgo, localeFromLanguage } from '@/lib/utils'
-import { accountTypeLabelKey, CASH_ACCOUNT_TYPES, HOLDING_ACCOUNT_TYPES } from '@/lib/constants'
+import { cn, FRESHNESS_TEXT_CLASS, formatLocalDate, formatNumber, formatPercent, formatTimeAgo, localeFromLanguage, toLocalIsoDate } from '@/lib/utils'
+import { accountTypeLabelKey, CASH_ACCOUNT_TYPES, HOLDING_ACCOUNT_TYPES, INVESTMENT_ACCOUNT_TYPES } from '@/lib/constants'
+import { useMoney } from '@/hooks/use-money'
 import { type TimeRange } from '@/components/shared/TimeRangeSelector'
 import { useAppStore } from '@/stores/app-store'
 import type { Account, HoldingResponse, Transaction } from '@/types/api'
@@ -129,6 +132,9 @@ function AccountSubtitle({ account, now }: { account: Account; now: number }) {
   )
 }
 
+// The history chart's ranges: no 24H, a snapshot-based history has no intraday points.
+const ACCOUNT_HISTORY_RANGES: TimeRange[] = ['7D', '1M', '3M', 'YTD', '1Y', 'ALL']
+
 /**
  * One account's page: value history, holdings and positions, transactions, and the sections that
  * only apply to its type (property, SCPI, a synced CORUM Life contract, dividends).
@@ -141,14 +147,19 @@ export function AccountDetailPage() {
   const activeSavingsTab = searchParams.get('tab') === 'config' ? 'config' : 'overview'
   const { t, i18n } = useTranslation()
   const locale = localeFromLanguage(i18n.resolvedLanguage ?? i18n.language)
-  const accountId = parseInt(id!, 10)
+  const accountId = id && /^\d+$/.test(id) ? Number(id) : Number.NaN
+  const hasValidAccountId = Number.isFinite(accountId) && accountId > 0
   // The demo adapter has no handler for the export route (see AccountsPage).
   const demoMode = useAppStore(state => state.demoMode)
+  const referenceCurrency = useAppStore(state => state.referenceCurrency)
+  const money = useMoney()
 
-  const { data: account, isLoading } = useAccount(accountId)
+  const { data: account, isLoading, isError, refetch } = useAccount(accountId)
+  // Holdings poll live prices: only an account that holds positions asks for them.
+  const holdsPositions = account ? HOLDING_ACCOUNT_TYPES.includes(account.type) : false
   const { data: history } = useAccountHistory(accountId)
-  const { data: holdings } = useHoldingsWithLivePrices(accountId)
-  const { data: positions } = useAccountPositions(accountId)
+  const { data: holdings } = useHoldingsWithLivePrices(accountId, holdsPositions)
+  const { data: positions } = useAccountPositions(accountId, holdsPositions)
   const { data: transactions } = useAccountTransactions(accountId)
   const addTxMutation = useAddTransaction(accountId)
   const deleteTxMutation = useDeleteTransaction(accountId)
@@ -159,10 +170,12 @@ export function AccountDetailPage() {
   const createPeerLoan = useCreatePeerLoanFromTransaction()
   const assignRepayment = useAssignPeerLoanRepayment()
   const openLoans = useOpenPeerLoans()
-  const { data: pnlData } = useHistory(accountId ? [accountId] : [], 12)
+  const [range, setRange] = useState<TimeRange>('1Y')
+  const { data: pnlData } = useHistory(hasValidAccountId ? [accountId] : [], range === 'ALL' ? 1200 : 12)
   const { data: savingsSuggestions } = useSavingsSuggestions()
   const { data: categories } = useCategories()
   const categorizeMutation = useCategorize()
+  const logoUrlFor = useMerchantLogoUrl()
   const qc = useQueryClient()
 
   const [showHistory, setShowHistory] = useState(false)
@@ -174,7 +187,15 @@ export function AccountDetailPage() {
   const [editingHolding, setEditingHolding] = useState<HoldingResponse | null>(null)
   const [peerLoanTx, setPeerLoanTx] = useState<Transaction | null>(null)
   const [repaymentTx, setRepaymentTx] = useState<Transaction | null>(null)
-  const [range, setRange] = useState<TimeRange>('1Y')
+  // This page is reused across /accounts/:id: clear the overlays and the range on a switch.
+  const [prevAccountId, setPrevAccountId] = useState(accountId)
+  if (!Object.is(accountId, prevAccountId)) {
+    setPrevAccountId(accountId)
+    setShowHistory(false)
+    setEditing(false)
+    setEditingHolding(null)
+    setRange('1Y')
+  }
   // Render time for the freshness grade, kept out of render (React Compiler purity).
   const [now] = useState(() => Date.now())
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -195,7 +216,7 @@ export function AccountDetailPage() {
           }
         },
         onError: (err) => {
-          toast.error(t('accounts.importError', { message: err instanceof Error ? err.message : 'Unknown error' }))
+          toast.error(t('accounts.importError', { message: formatApiError(err, t) }))
         },
       })
     }
@@ -215,7 +236,28 @@ export function AccountDetailPage() {
     )
   }
 
-  if (!account && !isLoading) return null
+  const backButton = (
+    <Button
+      variant="ghost"
+      className="-ml-3 h-9 w-fit gap-1.5 px-3 text-muted-foreground"
+      onClick={() => navigate('/accounts')}
+    >
+      <ArrowLeft className="size-4" />
+      {t('accounts.title')}
+    </Button>
+  )
+
+  if (!account && !isLoading) {
+    return (
+      <div className="flex flex-col gap-4">
+        {backButton}
+        <ErrorState
+          message={isError ? t('common.error') : t('common.notFound')}
+          onRetry={isError ? () => void refetch() : undefined}
+        />
+      </div>
+    )
+  }
 
   if (!account) {
     return (
@@ -248,12 +290,18 @@ export function AccountDetailPage() {
   const isSavings = account.type === 'SAVINGS' || account.type === 'LEP' || !!account.savingsConfig || !!savingsSuggestion
   const isRealEstate = account.type === 'REAL_ESTATE'
   const isScpi = account.type === 'SCPI'
-  const showHoldings = HOLDING_ACCOUNT_TYPES.includes(account.type)
+  const showHoldings = holdsPositions
+  // Mirrors the backend: trades rebuild positions, so a synced investment account keeps its
+  // provider's; cash lines never touch a synced balance, so every other non-loan account takes them.
+  const canImportCsv = !hidesLedger && (account.isManual || !INVESTMENT_ACCOUNT_TYPES.includes(account.type))
   const recentSnapshots = [...(history ?? [])].reverse().slice(0, 10)
   const canEdit = account.isOwner !== false
 
   // The backend owns EUR valuation and falls back atomically to the broker snapshot.
   const displayBalance = account.currentBalanceEur
+  // A due date already behind us is the last statement, already debited (deferred-debit cards).
+  const statementSettled = account.cardNature === 'DEFERRED_DEBIT'
+    && account.paymentDueDate != null && account.paymentDueDate <= toLocalIsoDate()
 
   // PnL from unified history endpoint (pre-computed by backend)
   const pnlLatest = pnlData && pnlData.length > 0 ? pnlData[pnlData.length - 1] : null
@@ -263,7 +311,7 @@ export function AccountDetailPage() {
 
   // ── Hero: the balance, what moved it, and the few figures that matter for this type ──
   // Snapshots are in the account's currency, so the month change is only stated in euros.
-  const change = account.currency === 'EUR' ? monthChange(history ?? []) : null
+  const change = account.currency === referenceCurrency ? monthChange(history ?? []) : null
   const property = isRealEstate ? account.realEstate : undefined
   const propertyGain = property && property.costBasis > 0 ? displayBalance - property.costBasis : null
 
@@ -295,10 +343,10 @@ export function AccountDetailPage() {
     if (account.openedAt) stats.push(<Stat key="opened" label={t('accounts.openedAt')} value={formatLocalDate(account.openedAt)} />)
   } else if (isCard) {
     heroLabel = t('accounts.currentDebt')
-    if (account.paymentDueAmount != null) stats.push(<Stat key="due" label={t('accounts.amex.amountDue')} value={<CurrencyDisplay value={account.paymentDueAmount} />} />)
-    if (account.paymentDueDate) stats.push(<Stat key="date" label={t('accounts.amex.dueDate')} value={formatLocalDate(account.paymentDueDate)} />)
+    if (account.paymentDueAmount != null) stats.push(<Stat key="due" label={t(statementSettled ? 'accounts.amex.lastStatement' : 'accounts.amex.amountDue')} value={<CurrencyDisplay value={account.paymentDueAmount} />} />)
+    if (account.paymentDueDate) stats.push(<Stat key="date" label={t(statementSettled ? 'accounts.amex.debitedOn' : 'accounts.amex.dueDate')} value={formatLocalDate(account.paymentDueDate)} />)
     if (account.cardNature) stats.push(<Stat key="nature" label={t('accounts.cardNature.label')} value={t(`accounts.cardNature.${account.cardNature}`)} />)
-    if (account.rewardPoints != null) stats.push(<Stat key="miles" label={t('accounts.amex.miles')} value={formatNumber(account.rewardPoints, locale)} />)
+    if (account.rewardPoints != null) stats.push(<Stat key="miles" label={t('accounts.amex.miles')} value={money.quantity(formatNumber(account.rewardPoints, locale))} />)
   } else if (isPeerLoan) {
     // What is still owed back; the terms, ledger and forecast live in its own section below.
     heroLabel = t('peerLoan.summary.remaining')
@@ -365,7 +413,7 @@ export function AccountDetailPage() {
         <CardTitle>{t('accounts.valueAndInvested')}</CardTitle>
       </CardHeader>
       <CardContent>
-        <NetWorthChart data={pnlData} range={range} onRangeChange={setRange} totalLabel={heroLabel} />
+        <NetWorthChart data={pnlData} range={range} ranges={ACCOUNT_HISTORY_RANGES} onRangeChange={setRange} totalLabel={heroLabel} />
       </CardContent>
     </Card>
   ) : property ? (
@@ -379,7 +427,7 @@ export function AccountDetailPage() {
           <span className="text-sm font-medium text-muted-foreground">{heroLabel}</span>
           <CurrencyDisplay value={displayBalance} className="text-4xl leading-tight font-bold tracking-tight tabular-nums text-foreground @sm:text-[44px]" />
           {delta}
-          {account.currency !== 'EUR' && (
+          {account.currency !== referenceCurrency && (
             <span className="text-xs text-muted-foreground">
               <CurrencyDisplay value={account.currentBalance} currency={account.currency} />
               {account.ticker ? ` (${account.ticker})` : ''}
@@ -416,7 +464,7 @@ export function AccountDetailPage() {
                   {importTRMutation.isPending ? t('common.loading') : t('accounts.importCsvTR')}
                 </Button>
               )}
-              {showHoldings && (
+              {canImportCsv && (
                 <Button size="sm" variant="outline" className="h-9 px-4" onClick={() => setShowImport(true)}>
                   <Upload className="size-4" />
                   {t('import.importCsv')}
@@ -428,6 +476,7 @@ export function AccountDetailPage() {
               </Button>
             </>}
             transactions={transactions}
+            logoUrlFor={logoUrlFor}
             accountProvider={account.provider}
             onDelete={(txId) => deleteTxMutation.mutate(txId)}
             onEdit={(tx) => setEditingTx(tx)}
@@ -465,14 +514,7 @@ export function AccountDetailPage() {
     <div className="flex flex-col gap-4">
       <header className="mb-2 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div className="flex min-w-0 flex-col gap-2">
-          <Button
-            variant="ghost"
-            className="-ml-3 h-9 w-fit gap-1.5 px-3 text-muted-foreground"
-            onClick={() => navigate('/accounts')}
-          >
-            <ArrowLeft className="size-4" />
-            {t('accounts.title')}
-          </Button>
+          {backButton}
           <div className="flex min-w-0 items-center gap-3">
             <AccountMark account={account} size="lg" />
             <div className="flex min-w-0 flex-col gap-0.5">
@@ -484,6 +526,7 @@ export function AccountDetailPage() {
           </div>
         </div>
         <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <PinToDashboardButton account={account} />
           <Button variant="outline" className="px-4" onClick={() => setShowHistory(true)}>
             <Calendar className="size-4" />
             {t('accounts.snapshots')}
@@ -522,12 +565,12 @@ export function AccountDetailPage() {
       {isLoan && <OwnershipEditor accountId={account.id} canEdit={account.isOwner !== false} />}
 
       {/* Peer loan detail: nominal receivable, dated ledger, forecast and closure */}
-      {isPeerLoan && <PeerLoanDetailSection accountId={account.id} />}
+      {isPeerLoan && <PeerLoanDetailSection key={`peer-loan-${account.id}`} accountId={account.id} />}
 
       {/* Property detail: description, valuation, financing and ownership split */}
-      {isRealEstate && <PropertyDetailSection account={account} />}
+      {isRealEstate && <PropertyDetailSection key={`property-${account.id}`} account={account} />}
 
-      {isScpi && <ScpiDetailSection account={account} />}
+      {isScpi && <ScpiDetailSection key={`scpi-${account.id}`} account={account} />}
 
       {/* Contract figures the insurer reports (a synced assurance-vie). */}
       {account.type === 'ASSURANCE_VIE' && account.contract && <LifeContractSection account={account} />}
@@ -559,8 +602,9 @@ export function AccountDetailPage() {
             <HoldingsTable
               key={`holdings-${accountId}`}
               holdings={holdings}
-              onEdit={setEditingHolding}
-              onDelete={(h) => deleteHoldingMutation.mutate(h.ticker)}
+              // A co-owner reads the lines; only the owner edits or deletes them.
+              onEdit={canEdit ? setEditingHolding : undefined}
+              onDelete={canEdit ? (h) => deleteHoldingMutation.mutate(h.ticker) : undefined}
             />
           )
         ) : (
@@ -586,6 +630,7 @@ export function AccountDetailPage() {
           </TabsContent>
           <TabsContent value="config" className="mt-4">
             <SavingsConfigSection
+              key={`savings-${account.id}`}
               accountId={account.id}
               initialConfig={account.savingsConfig}
               suggestedProduct={savingsSuggestion?.suggestedProduct}
@@ -607,8 +652,8 @@ export function AccountDetailPage() {
         isLoading={addTxMutation.isPending}
       />
 
-      {/* Import CSV modal (investment accounts) */}
-      {showHoldings && (
+      {/* Import CSV modal: trades on a manual investment account, statement lines on any other */}
+      {canImportCsv && (
         <ImportTransactionsModal
           open={showImport}
           onOpenChange={setShowImport}

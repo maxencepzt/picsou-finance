@@ -1,6 +1,6 @@
 # Feature: Manual Transactions
 
-> Last updated: 2026-10-31
+> Last updated: 2026-12-13
 
 ## Context
 
@@ -56,7 +56,7 @@ ALTER TABLE transaction
 `TransactionType` enum: `DEPOSIT`, `WITHDRAWAL`, `BUY`, `SELL`, `DIVIDEND`, `FEE`.
 
 - Cash accounts (CHECKING, SAVINGS, LEP, OTHER): use DEPOSIT / WITHDRAWAL. The `amount` field is signed (positive = deposit, negative = withdrawal).
-- Investment accounts (PEA, COMPTE_TITRES, CRYPTO): use BUY / SELL. The `amount` is signed (negative for BUY, positive for SELL, reflecting cash flow).
+- Investment accounts (PEA, COMPTE_TITRES, CRYPTO, ASSURANCE_VIE, PER, PRECIOUS_METALS, BROKERAGE): use BUY / SELL. The `amount` is signed (negative for BUY, positive for SELL, reflecting cash flow).
 
 ### Entering a position by ISIN
 
@@ -68,16 +68,39 @@ On an investment account, the instrument field accepts **either** a Yahoo ticker
   A successfully resolved ISIN is replaced by the Yahoo ticker and never appears in the row.
   `TransactionResponse.txType` lets the frontend add the localized transaction label (see Gotchas).
 
+**The ISIN stays the identity (#703).** The entered ISIN (check digit valid, not a crypto
+`XF000…` pseudo-ISIN, not on a crypto account) is recorded against the ticker it resolved to in
+`security_profile` (`holdings::record_ticker_isin`, which never overwrites an ISIN the ticker
+already has). `recompute_holdings` then gives every line without an ISIN the one recorded for its
+ticker (`holdings::link_known_isins`), so the line carries `account_holding.isin` and is priced by
+ISIN (see [isin-pricing.md](isin-pricing.md)). This also covers trades entered under the ticker
+itself once its ISIN is known. At startup, `link_manual_holding_isins` links the lines of every
+live manual account the same way, for trades stored before #703. `isin_ticker_repair` records
+the ISIN it repairs against the ticker it finds, so a repaired line keeps it too. The first ISIN
+recorded for a ticker wins (`security_profile.ticker` is unique): a second ISIN that OpenFIGI maps
+to the same ticker is priced by the first. Linking only fills a line with no ISIN; it never
+rewrites one. An ISIN OpenFIGI cannot resolve stays the ticker and is recorded against itself, so
+the line still carries it. Crypto accounts never take an ISIN. Old trades entered by ISIN before
+#703 are linked when a connector or the repair pass recorded that ISIN for their ticker, or when
+their ticker is still the raw ISIN (on any account but crypto, never an `XF000` pseudo-ISIN).
+
 A user-supplied "Nom" always wins over the resolved name. The same logic runs for both add and edit (`addTransaction` and `updateTransaction` share `applyInstrumentFields`).
 
 ### Balance derivation (cash accounts)
 
+The history rebuild reads date, amount and native currency in reverse ledger order.
+It resolves exchange rates before replacing derived snapshots in batches. The delete
+is restricted to the account and to derived rows selected by the reconstruction plan.
+Hand-entered statements remain anchors.
+
 A cash account is a type for which `AccountType.isLedger()` is true. An investment account
 recomputes its holdings instead, and a valued account (`SCPI`, `REAL_ESTATE`,
-`EMPLOYEE_SAVINGS`) keeps its valuation: the transaction is recorded but never moves the balance
+`EMPLOYEE_SAVINGS`, `CROWDFUNDING`) keeps its valuation: the transaction is recorded but never moves the balance
 or its history, since summing a SCPI's dividends would replace the value of its shares.
 
-When a manual transaction is added, edited, or deleted on a **manual** cash account (`account.isManual = true`), `ManualTransactionService` recomputes `account.currentBalance` anchored on the latest hand-entered statement when there is one (`FinaryPersistenceHelper.computeManualLedgerBalance()`: the statement plus the transactions booked after it, via `sumAmountByAccountIdAfterStatement` — a same-day transaction counts only if created after the statement was entered (`statement_entered_at`, not row creation: a recycled DERIVED row keeps its old `created_at`), since end-of-day statements already include their day's earlier movements). The anchor is the statement's stored native figure, so a later FX move never changes the balance on its own (rows written before the native figure existed fall back to converting the EUR value back). With no statement the ledger is assumed complete from zero and the balance stays the sum of all transaction amounts (`sumAmountByAccountId`). It then calls `FinaryPersistenceHelper.reconstructSnapshotsFromDb()`, which rebuilds the derived history but never deletes or overwrites a hand-entered (`MANUAL`) snapshot: manual dates are skipped and no derived row is created before the oldest statement. The HomeBank, Actual Budget and Finary file import paths share the statement preservation through the same helper; manual transactions, HomeBank, and Actual Budget also anchor the balance on the statement, while the Finary file importer and a Finary API re-sync only preserve statements (the balance stays the imported figure).
+When a manual transaction is added, edited, or deleted on a **manual** cash account (`account.isManual = true`), `ManualTransactionService` recomputes `account.currentBalance` anchored on the latest hand-entered statement when there is one (`manual_ledger::compute_manual_ledger_balance`: the statement plus the transactions booked after it, via `sum_amount_by_currency_after_statement` — a same-day transaction counts only if created after the statement was entered (`statement_entered_at`, not row creation: a recycled DERIVED row keeps its old `created_at`), since end-of-day statements already include their day's earlier movements). The anchor is the statement's stored native figure, so a later FX move never changes the balance on its own (rows written before the native figure existed fall back to converting the EUR value back). With no statement the ledger is assumed complete from zero and the balance stays the sum of all transaction amounts (`sum_amount_by_currency`). Rows whose `native_currency` matches the account's currency are summed directly without touching FX rates; rows booked in another currency are converted into the account's currency via EUR (failing with HTTP 422 if a required FX rate is missing or non-positive), keeping `account.current_balance` aligned with the EUR history rebuilt by `manual_ledger::reconstruct_snapshots_from_db`.
+
+When `add_transaction` receives an omitted or blank `currency`, `native_currency` defaults to the account's currency (falling back to `EUR` only if the account itself has no currency). Explicit currencies are trimmed and uppercased; `update_transaction` preserves the stored `native_currency` when `currency` is omitted or blank. `reconstruct_snapshots_from_db` rebuilds the derived history without deleting or overwriting a hand-entered (`MANUAL`) snapshot: manual dates are skipped and no derived row is created before the oldest statement. The HomeBank, Actual Budget and Finary file import paths share the statement preservation through the same helper; manual transactions, HomeBank, and Actual Budget also anchor the balance on the statement, while the Finary file importer and a Finary API re-sync only preserve statements (the balance stays the imported figure).
 
 Entering a statement also recomputes: `addManualSnapshot` anchors the balance and rebuilds the derived history on manual ledger accounts, so the transaction-then-statement order converges to the same state as statement-then-transaction (issue #543).
 
@@ -93,9 +116,42 @@ balances, or snapshots. Finary-created accounts have `isManual = true`, so they 
 transaction-derived path. The MCP `add_transaction` tool goes through the same service and
 inherits the rule.
 
+### Taking a synced account over by hand (#560)
+
+A bank can keep listing an account it no longer refreshes: Enable Banking shows French livrets
+(Livret A, LDDS) under PSD2 without serving their balance or movements. Ticking **Manual** in the
+edit form of a synced **Enable Banking** cash-ledger account (`requisition_id IS NOT NULL`,
+`AccountType.isLedger()`, excluding `LOAN`) turns it into a manual ledger:
+
+- Eligibility is computed on the backend (`Account::can_be_taken_over`) and exposed on
+  `AccountResponse.canTakeOver`. Other connectors do not skip `is_manual` accounts on re-sync, so
+  the edit form hides the **Manual** checkbox and hint on non-Enable-Banking and non-ledger synced
+  accounts. Sending `isManual: true` on any other synced account returns HTTP `400`
+  (`ACCOUNT_TAKE_OVER_UNSUPPORTED`); editing a synced `LOAN` or `REAL_ESTATE` account ignores
+  `isManual` and keeps it synced.
+- Taking an account over clears its `requisition_id` (and `AccountConnectionService` ignores manual
+  accounts when counting live accounts on an Enable Banking requisition), so deleting the last
+  remaining synced sibling removes the requisition while Enable Banking still matches and skips the
+  manual account by `external_account_id` or `(iban, currency)`.
+- When snapshots exist, the first day of the newest run of equal snapshots becomes a `MANUAL`
+  statement carrying the imported balance, preserving its `statement_entered_at` (or `created_at`
+  when unset). The daily job copies a balance the bank stopped refreshing onto every later day;
+  those copies stay `DERIVED` for the rebuild. Every older snapshot becomes `MANUAL` too, so the
+  rebuild keeps the history the bank reported.
+- When no snapshot exists yet: a zero-balance account inserts no statement (so manual deposits
+  entered before the switch count from zero); a non-zero balance anchors on `last_synced_at`
+  (falling back to `created_at`) instead of `now`.
+- The balance is recomputed with `computeManualLedgerBalance`: the statement plus every row booked
+  after it, the annotations entered before the switch included. The history is rebuilt from there.
+- Enable Banking skips a manual account it still lists: no balance overwrite, no row import.
+
+Only the form's checkbox does this. The MCP `update_account` tool has no such choice, so an edit
+through it never takes a synced account over. Unticking **Manual** later does not give the account back to
+the bank: the flag only moves from synced to manual.
+
 ### Holdings derivation (investment accounts)
 
-`HoldingComputeService.recomputeHoldings(account)` is called after every manual transaction add, edit, or delete on a **manual** PEA, COMPTE_TITRES, or CRYPTO account. Synced investment accounts preserve provider-owned positions when manual transaction annotations change:
+`HoldingComputeService.recomputeHoldings(account)` is called after every manual transaction add, edit, or delete on a **manual** investment account (PEA, COMPTE_TITRES, CRYPTO, ASSURANCE_VIE, PER, PRECIOUS_METALS, or BROKERAGE). Synced investment accounts preserve provider-owned positions when manual transaction annotations change:
 
 1. Fetches all BUY/SELL transactions for the account, ordered by date ASC.
 2. Groups by ticker: `net quantity = Σ(BUY qty) − Σ(SELL qty)`.
@@ -139,7 +195,7 @@ Bank-synced transactions (`isManual = false`) are read-only for amount, date, an
 **Cash accounts (CHECKING, SAVINGS, LEP, OTHER):**
 - Date, DEPOSIT/WITHDRAWAL toggle, Description, Amount (always positive — toggle sets sign), Category (optional dropdown — pre-filled from existing category when editing)
 
-**Investment accounts (PEA, COMPTE_TITRES, CRYPTO):**
+**Investment accounts (PEA, COMPTE_TITRES, CRYPTO, ASSURANCE_VIE, PER, PRECIOUS_METALS, BROKERAGE):**
 - Date, BUY/SELL toggle, **Ticker ou ISIN** (a ticker like `IWDA.AS` or a 12-char ISIN like `IE00B4L5Y983`), Name (auto-filled from existing holdings when the ticker matches; otherwise resolved from the ISIN backend-side), Quantity, Price per unit, **Fees (optional, folded into the PMP)**, Total (read-only)
 
 The Transactions list groups rows by booking date. Headings stay compact for a single-year list;
@@ -150,23 +206,23 @@ frontend i18n. Provider descriptions on synced transactions remain unchanged. Ta
 a detail sheet/dialog; for synced transactions the **category chip there is tappable** and opens
 the category picker, while all other fields remain display-only.
 
-After submit, `useAddTransaction` / `useDeleteTransaction` hooks invalidate the `transactions`, `history`, `account`, and `dashboard` queries.
+After submit, `useAddTransaction` / `useUpdateTransaction` / `useDeleteTransaction` hooks invalidate `accounts` (covering the account list, portfolio, account detail, transactions, holdings, account history, and realized P&L), `dashboard`, `history`, `pnl`, `net-worth-intraday`, `analysis`, `goals`, `dividends`, and `budget` queries.
 
 ### Key files
 
 | File | Role |
 |------|------|
-| `backend/src/main/resources/db/migration/V24__manual_transactions.sql` | Schema extension (is_manual, tx_type, ticker, quantity, price_per_unit) |
-| `backend/src/main/resources/db/migration/V36__transaction_security_name.sql` | Adds `transaction.name` (position label) |
-| `backend/src/main/java/com/picsou/model/TransactionType.java` | Enum (DEPOSIT, WITHDRAWAL, BUY, SELL, DIVIDEND, FEE) |
-| `backend/src/main/java/com/picsou/service/HoldingComputeService.java` | Derives holdings (qty, VWAP, **name**) from BUY/SELL transactions |
-| `backend/src/main/java/com/picsou/service/ManualTransactionService.java` | Orchestrates add/edit/delete + re-derivation; persists `fees`; delegates ISIN/ticker/description to `InstrumentFieldResolver` |
-| `backend/src/main/java/com/picsou/service/InstrumentFieldResolver.java` | Shared ISIN→ticker/name resolver with language-neutral persisted descriptions (reused by the CSV importer) |
-| `backend/src/main/java/com/picsou/imports/TransactionAmountCalculator.java` | Single source of truth for the signed `amount` incl. fees |
-| `backend/src/main/resources/db/migration/V53__transaction_fees.sql` | Adds `transaction.fees` (folds into the PMP) |
-| `backend/src/main/java/com/picsou/adapter/OpenFigiIsinConverter.java` | `isIsin()` detection + `resolve()` ISIN→ticker+name (shared with bank sync) |
-| `backend/src/main/java/com/picsou/controller/AccountController.java` | POST/DELETE `/accounts/{id}/transactions` |
-| `backend/src/main/java/com/picsou/repository/TransactionRepository.java` | `deleteByAccountIdAndIsManualFalse`, `sumAmountByAccountId`, `findByAccountIdAndTxTypeInOrderByDateAsc` |
+| `backend-rs/migrations/V24__manual_transactions.sql` | Schema extension (is_manual, tx_type, ticker, quantity, price_per_unit) |
+| `backend-rs/migrations/V36__transaction_security_name.sql` | Adds `transaction.name` (position label) |
+| `backend-rs/src/ledger/model.rs` | Enum (DEPOSIT, WITHDRAWAL, BUY, SELL, DIVIDEND, FEE) |
+| `backend-rs/src/ledger/holding_compute.rs` | Derives holdings (qty, VWAP, **name**) from BUY/SELL transactions |
+| `backend-rs/src/ledger/manual_transactions.rs` | Orchestrates add/edit/delete + re-derivation; persists `fees`; delegates ISIN/ticker/description to `InstrumentFieldResolver` |
+| `InstrumentFieldResolver.java` | Shared ISIN→ticker/name resolver with language-neutral persisted descriptions (reused by the CSV importer) |
+| `TransactionAmountCalculator.java` | Single source of truth for the signed `amount` incl. fees |
+| `backend-rs/migrations/V53__transaction_fees.sql` | Adds `transaction.fees` (folds into the PMP) |
+| `backend-rs/src/market/openfigi.rs` | `isIsin()` detection + `resolve()` ISIN→ticker+name (shared with bank sync) |
+| `backend-rs/src/accounts/service.rs` | POST/DELETE `/accounts/{id}/transactions` |
+| `TransactionRepository.java` | `deleteByAccountIdAndIsManualFalse`, `sumAmountByAccountId`, `findByAccountIdAndTxTypeInOrderByDateAsc` |
 | `frontend/src/components/shared/AddTransactionModal.tsx` | Account-type-aware form modal |
 | `frontend/src/components/shared/TransactionsList.tsx` | Localized transaction-type fallbacks, date grouping with unambiguous historical years, manual badge, and delete button |
 | `frontend/src/features/accounts/hooks.ts` | `useAddTransaction`, `useDeleteTransaction` |
@@ -194,7 +250,7 @@ After submit, `useAddTransaction` / `useDeleteTransaction` hooks invalidate the 
 ## Tests
 
 - `HoldingComputeServiceTest` — 11 unit tests: BUY-only, multi-BUY VWAP, BUY+SELL, fully-sold position, null ticker/quantity skipping, multiple tickers, existing holding update, plus position name = newest transaction's name and name-preserved-when-transactions-have-none.
-- `ManualTransactionServiceTest` — manual cash add (balance anchored via the helper + snapshots rebuilt), synced cash add (transaction saved, balance/snapshots untouched), investment add (holdings recomputed, for both manual and synced accounts), non-owned account rejection, manual delete, synced-account delete (no reconstruct), synced-transaction delete rejection, not-found rejection, plus ISIN input → resolved ticker/name/description and plain-ticker uppercased with the user "Nom" winning.
-- `FinaryPersistenceHelperTest` — statement preservation: hand-entered snapshots survive a rebuild (never deleted, dates skipped, no derived row before the oldest statement, a manual today wins over the anchor); balance anchoring (no statement → sum of every transaction, statement → statement plus later transactions, foreign-currency anchor converted back, missing rate throws).
+- `ManualTransactionServiceTest` (`tests/integration/ledger/manual_transactions.rs`) — manual cash add (balance anchored via the helper + snapshots rebuilt), synced cash add (transaction saved, balance/snapshots untouched), investment add (holdings recomputed, for both manual and synced accounts), non-owned account rejection, manual delete, synced-account delete (no reconstruct), synced-transaction delete rejection, not-found rejection, ISIN input → resolved ticker/name/description, plain-ticker uppercased with the user "Nom" winning, omitted/blank currency defaulting to the account currency, explicit foreign currency converting the balance without snapshot drift, blank currency on update preserving the stored currency, and HTTP endpoint rollback with 422 on missing FX rate.
+- `FinaryPersistenceHelperTest` (`tests/integration/ledger/manual_ledger.rs`) — statement preservation: hand-entered snapshots survive a rebuild (never deleted, dates skipped, no derived row before the oldest statement, a manual today wins over the anchor); balance anchoring (no statement → sum of every transaction, statement → statement plus later transactions, foreign-currency anchor converted back, foreign-currency transactions converted into the account currency with 422 on missing/zero rate).
 - `TransactionsList.test.tsx` — localized BUY, SELL, DIVIDEND, and FEE fallbacks, provider-description preservation, localized search, and date-heading behavior.
 - `OpenFigiIsinConverterTest` — 4 unit tests for the `isIsin()` detector: valid ISINs, case/whitespace normalization, rejects tickers/non-ISIN strings, rejects null/blank.

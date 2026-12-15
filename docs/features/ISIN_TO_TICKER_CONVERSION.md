@@ -1,12 +1,18 @@
 # Feature: ISIN to Yahoo Finance Ticker Conversion
 
-> Last updated: 2026-08-10
+> Last updated: 2026-12-02
 
 ## Context
 
+> **Not a price source since #706.** A holding that carries its ISIN (`account_holding.isin`) on a
+> non-crypto account is priced by that ISIN only ([isin-pricing.md](isin-pricing.md)). The ticker
+> resolved here is still stored with the line, for its display name, logo, security profile and
+> dividends, and it still prices lines that have no ISIN. The Yahoo check below stays because a
+> logo and a profile need a symbol Yahoo carries.
+
 Trade Republic returns account holdings with ISIN codes (e.g., `IE00BYVQ9F29`), but Yahoo Finance expects ticker symbols (e.g., `IWDA.AS`). This feature converts ISINs to Yahoo-compatible tickers via the OpenFIGI API, and also resolves the display name (e.g., "ISHARES CORE MSCI WORLD") for the frontend.
 
-OpenFIGI answers with *every* listing of an instrument, not with the one Yahoo quotes, so the pick is **verified against Yahoo** before it is returned — see [Verification](#verification-the-pick-is-checked-against-yahoo) and [ADR 2026-08-10](../decisions/2026-08-10-yahoo-verified-isin-tickers.md). A ticker that cannot be priced is not a cosmetic problem: `AccountService.valuation()` drops an unpriceable holding from the account total, so an all-ETF account where every ISIN resolved badly displays **0 €** (GH issue #74).
+OpenFIGI answers with *every* listing of an instrument, not with the one Yahoo quotes, so the pick is **verified against Yahoo** before it is returned — see [Verification](#verification-the-pick-is-checked-against-yahoo) and [ADR 2026-08-10](../decisions/2026-08-10-yahoo-verified-isin-tickers.md). A ticker that cannot be priced is not a cosmetic problem for a line without an ISIN: the valuation (`ledger::valuation`) leaves an unpriced line out of the account total (GH issue #74). A line with an ISIN is priced by it, never by this ticker (#706).
 
 The converter is shared by several callers: the **Trade Republic sync** (its original use), **manual transaction entry** (a user can type an ISIN instead of a ticker in the *Add transaction* form — see [manual-transactions.md](./manual-transactions.md)), the **CSV importer**, **Bourso**, and **DEGIRO** sync. All resolve at write time so an ISIN entry and the equivalent ticker entry collapse into one position.
 
@@ -14,15 +20,15 @@ The converter is shared by several callers: the **Trade Republic sync** (its ori
 
 ### Key files
 
-- `backend/src/main/java/com/picsou/adapter/OpenFigiIsinConverter.java` — ISIN→ticker+name conversion via OpenFIGI `/v3/mapping` API; also exposes `public static boolean isIsin(String)`, the 12-char ISIN detector reused by callers to decide whether to resolve
-- `backend/src/main/java/com/picsou/service/TradeRepublicSyncService.java` — calls `resolve()` during sync, stores ticker and name
-- `backend/src/main/java/com/picsou/service/ManualTransactionService.java` — calls `isIsin()` + `resolve()` when a user enters an instrument by ISIN in the *Add transaction* form (`applyInstrumentFields`)
-- `backend/src/main/java/com/picsou/service/DegiroSyncService.java` — calls `resolve()` for each DEGIRO position's ISIN during sync
-- `backend/src/main/java/com/picsou/port/SymbolCatalogPort.java` — "do you carry this symbol, and what do you know for this identifier", the contract the resolved ticker is verified against
-- `backend/src/main/java/com/picsou/adapter/YahooFinancePriceProvider.java` — rejects unconvertible ISINs via regex in `supports()`; implements `SymbolCatalogPort` (`hasQuote()` probes a candidate symbol, `searchSymbols()` asks Yahoo what *it* knows for an ISIN)
-- `backend/src/main/java/com/picsou/config/IsinTickerRepairRunner.java` — startup pass that re-resolves manual transactions still carrying a raw ISIN as their ticker
-- `backend/src/main/java/com/picsou/service/DegiroSyncService.java` and `BoursoSyncService.java` — call `resolveIsinOrSymbol(isin, symbol, providerName)` for each position: brokers ship positions with or without an ISIN, so the shared helper prefers the ISIN (it prices through Yahoo), falls back to the broker's own symbol, and keeps the broker label unless OpenFIGI knows a better name
-- `backend/src/main/java/com/picsou/adapter/YahooFinancePriceProvider.java` — rejects unconvertible ISINs via regex in `supports()`
+- `backend-rs/src/market/openfigi.rs` — ISIN→ticker+name conversion via OpenFIGI `/v3/mapping` API; also exposes `public static boolean isIsin(String)`, the 12-char ISIN detector reused by callers to decide whether to resolve
+- `backend-rs/src/connectors/trade_republic/sync.rs` — calls `resolve()` during sync, stores ticker and name
+- `backend-rs/src/ledger/manual_transactions.rs` — calls `isIsin()` + `resolve()` when a user enters an instrument by ISIN in the *Add transaction* form (`applyInstrumentFields`)
+- `backend-rs/src/connectors/degiro/mod.rs` — calls `resolve()` for each DEGIRO position's ISIN during sync
+- `backend-rs/src/market/yahoo.rs` — "do you carry this symbol, and what do you know for this identifier", the contract the resolved ticker is verified against
+- `backend-rs/src/market/yahoo.rs` — rejects unconvertible ISINs via regex in `supports()`; implements `SymbolCatalogPort` (`hasQuote()` probes a candidate symbol, `searchSymbols()` asks Yahoo what *it* knows for an ISIN)
+- `IsinTickerRepairRunner.java` — startup pass that re-resolves manual transactions still carrying a raw ISIN as their ticker
+- `backend-rs/src/connectors/degiro/mod.rs` and `backend-rs/src/connectors/bourso/sync.rs` — call `resolveIsinOrSymbol(isin, symbol, providerName)` for each position: brokers ship positions with or without an ISIN, so the shared helper prefers the ISIN (it prices through Yahoo), falls back to the broker's own symbol, and keeps the broker label unless OpenFIGI knows a better name
+- `backend-rs/src/market/yahoo.rs` — rejects unconvertible ISINs via regex in `supports()`
 - `frontend/src/components/shared/HoldingsCard.tsx` — displays name in title, ticker in square badge
 
 ### Flow
@@ -193,13 +199,23 @@ it decides which listing is *preferred among those that work*.
   ordering above is unchanged and its tests still lock it in; what changed is
   that a dead pick no longer reaches the holding. The gap this bullet used to
   describe as accepted is closed (GH issues #74, #78).
-- **A missing ticker costs the whole position, not just its own row.**
-  `AccountService.valuation()` excludes a holding it cannot price from the
-  account total *and* from the cost basis (ADR 2026-08-01). That is the right
-  call for one holding out of ten; when every holding of an account is
-  unpriceable there is nothing left, and a manual account (no `cash_balance`,
-  no provider total to fall back on) displays `0 €` with a flat graph. Any
-  change to ISIN resolution should be read with that amplification in mind.
+- **A pick that quotes is not proof it is the right instrument.** `priceable()`
+  only checks that Yahoo returns *a* price. `LU1829219390` (Amundi Euro Stoxx
+  Banks, 4.41 EUR) resolves to the US grey-market `MULYF`, quoted 376.28 EUR,
+  which priced a BoursoBank PEA line at 30 102 EUR instead of 353 (issue #683).
+  The converter is left as is, since some US OTC picks are the live ones (see
+  above). The guard sits in the valuation instead: on a provider-valued account
+  a quote more than a factor of two from the bank's line value is dropped. See
+  `price-service.md`. A holding with an ISIN, on any non-crypto account, is priced by that ISIN and
+  never takes the `MULYF` quote (#706): with no ISIN price it shows the bank's value, or is unpriced.
+- **A missing price costs the line, not the account.** `ledger::valuation` prices a line with
+  an ISIN on a non-crypto account by that ISIN only (`quotes_for`, #706), and a line without one
+  by its ticker. A line with no quote takes the bank's own value (`provider_value_eur`); with
+  neither, it is left out of the account value *and* of the cost basis (ADR 2026-08-01). That is
+  the right call for one holding out of ten; when every line of a manual account (no
+  `cash_balance`, no provider total to fall back on) is unpriced, nothing is left and it displays
+  `0 €` with a flat graph. A bad ticker therefore only matters for a line without an ISIN. See
+  [isin-pricing.md](isin-pricing.md).
 - **OpenFIGI's `ticker` field is not always a symbol**. For bonds it holds the Bloomberg *description*: querying `XS2657412201` (airBaltic 14.5% 2029) returns `ticker: "AIRBAL 14.5 08/14/29 REGS"` on `exchCode: "EURONEXT-DUBLIN"`, which is absent from `EXCHANGE_SUFFIX` — so `byExchange` stayed empty and step 5 ("raw ticker from first entry") emitted that description verbatim as the holding's ticker. `pickBest()` now filters every candidate through `SYMBOL_PATTERN` (`[A-Z0-9][A-Z0-9.-]{0,14}`, checked before the exchange suffix is appended) and returns `null` when nothing plausible remains. `resolve()` then falls back to the ISIN, which `YahooFinancePriceProvider.supports()` already rejects — so an unmappable bond costs zero HTTP requests instead of one 404 per price lookup (GH issue #76).
 
 ## Tests
